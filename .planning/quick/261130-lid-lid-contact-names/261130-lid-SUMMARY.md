@@ -22,3 +22,8 @@ Cross-family review (OpenAI Codex, model reported as GPT-6, exact build not expo
 - Round 4 GO, no remaining findings. Codex did not rerun the suites (read-only sandbox); the author ran them.
 
 Not done (needs Thiago): push, PR, merge, restart of `com.thiago.whatsapp-mcp` and `com.thiago.whatsapp-bridge` on the Mac, bridge rebuild, VM rollout (`wa-bridges-update`). The whatsmeow pin (2026-10-17) is 44 days behind upstream; unrelated to this defect and left for a separate update.
+
+CI follow-up (2026-11-30, PR #27):
+- The full GitHub CI failed on `test_official_assembler_builds_root_payload_and_internalizes_venv_links`: it runs the assembler from `INCIDENT_CANDIDATE_ROOT` (`/home/thiago/worktrees/hermes-stable-20261106`), a checkout that exists only on the Hermes VM. PRs #24 to #26 carried the `local-ci` attestation, so the `checks` job was skipped and the failure never showed on GitHub.
+- The test is now skipped when that checkout is absent and still runs on the VM. No maintenance code changed.
+- Still open: on macOS `scripts/ci/local-ci.sh` cannot attest, because other Hermes maintenance tests need `renameat2` (Linux only).
