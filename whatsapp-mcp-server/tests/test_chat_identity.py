@@ -63,6 +63,8 @@ class ChatIdentityTests(unittest.TestCase):
         store = sqlite3.connect(self.whatsapp_db)
         store.execute("CREATE TABLE whatsmeow_lid_map (lid TEXT PRIMARY KEY, pn TEXT UNIQUE)")
         store.execute("INSERT INTO whatsmeow_lid_map (lid, pn) VALUES (?, ?)", (LID, PHONE))
+        store.execute("CREATE TABLE whatsmeow_device (jid TEXT PRIMARY KEY)")
+        store.execute("INSERT INTO whatsmeow_device (jid) VALUES ('me@s.whatsapp.net')")
         store.execute("""
             CREATE TABLE whatsmeow_contacts (
                 our_jid TEXT,
@@ -153,6 +155,199 @@ class ChatIdentityTests(unittest.TestCase):
         self.assertEqual(len(contacts), 1)
         self.assertEqual(contacts[0].phone_number, PHONE)
         self.assertEqual(contacts[0].jid, PHONE_JID)
+
+
+OWN_LID = "185602716745983"
+FRIEND_PHONE = "5511900000001"
+FRIEND_PHONE_JID = f"{FRIEND_PHONE}@s.whatsapp.net"
+FRIEND_LID = "139376151527560"
+FRIEND_LID_JID = f"{FRIEND_LID}@lid"
+STRANGER_LID_JID = "13520624177227@lid"
+STRANGER_PHONE = "5511900000002"
+NO_CHAT_PHONE_JID = "5511900000003@s.whatsapp.net"
+
+
+class LidContactNameTests(unittest.TestCase):
+    """Direct chats stored under a bare identifier still show and match names."""
+
+    tearDown = ChatIdentityTests.tearDown
+
+    def setUp(self):
+        ChatIdentityTests.setUp(self)
+        messages = sqlite3.connect(self.messages_db)
+        messages.executemany(
+            "INSERT INTO chats (jid, name, last_message_time, unread_count) VALUES (?, ?, ?, ?)",
+            [
+                # Named after our own LID: the first message was outgoing.
+                (FRIEND_LID_JID, OWN_LID, "2026-11-28T10:00:00-03:00", 2),
+                (STRANGER_LID_JID, "13520624177227", "2026-11-27T10:00:00-03:00", 0),
+                ("120363000000000000@g.us", "Grupo Michel", "2026-11-29T10:00:00-03:00", 0),
+            ],
+        )
+        messages.execute(
+            """INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            ("pc-1", FRIEND_LID_JID, FRIEND_LID, "o computador chegou", "2026-11-28T10:00:00-03:00", 0, ""),
+        )
+        messages.commit()
+        messages.close()
+
+        store = sqlite3.connect(self.whatsapp_db)
+        store.executemany(
+            "INSERT INTO whatsmeow_lid_map (lid, pn) VALUES (?, ?)",
+            [(FRIEND_LID, FRIEND_PHONE), ("13520624177227", STRANGER_PHONE)],
+        )
+        store.executemany(
+            """INSERT INTO whatsmeow_contacts
+               (our_jid, their_jid, first_name, full_name, push_name, business_name)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            [
+                # Address-book name lives under the phone JID, push name under the LID.
+                ("me@s.whatsapp.net", FRIEND_PHONE_JID, "", "Michel Sobrenome", "Mich", ""),
+                ("me@s.whatsapp.net", FRIEND_LID_JID, "", "", "Mich", ""),
+                ("me@s.whatsapp.net", NO_CHAT_PHONE_JID, "", "Michele Sem Conversa", "", ""),
+            ],
+        )
+        store.commit()
+        store.close()
+
+    def test_search_contacts_by_name_finds_lid_chat(self):
+        contacts = whatsapp.search_contacts("Michel")
+
+        self.assertEqual(
+            [(c.name, c.jid, c.phone_number) for c in contacts],
+            [
+                ("Michel Sobrenome", FRIEND_PHONE_JID, FRIEND_PHONE),
+                ("Michele Sem Conversa", NO_CHAT_PHONE_JID, "5511900000003"),
+            ],
+        )
+
+    def test_list_chats_shows_contact_name_for_lid_chat(self):
+        names = {chat.jid: chat.name for chat in whatsapp.list_chats(limit=50)}
+
+        self.assertEqual(names[FRIEND_LID_JID], "Michel Sobrenome")
+        self.assertEqual(names[STRANGER_LID_JID], f"+{STRANGER_PHONE}")
+        self.assertEqual(names[LID_JID], "8 Ball Shop LTDA")
+        self.assertEqual(names["120363000000000000@g.us"], "Grupo Michel")
+
+    def test_list_chats_query_matches_contact_name(self):
+        jids = [chat.jid for chat in whatsapp.list_chats(query="michel sobre")]
+
+        self.assertEqual(jids, [FRIEND_LID_JID])
+
+    def test_other_chat_readers_resolve_the_name(self):
+        self.assertEqual(whatsapp.get_chat(FRIEND_PHONE).name, "Michel Sobrenome")
+        self.assertEqual(whatsapp.get_direct_chat_by_contact(FRIEND_PHONE).name, "Michel Sobrenome")
+        self.assertEqual(whatsapp.get_contact_chats(FRIEND_LID_JID)[0].name, "Michel Sobrenome")
+        unread = {row["jid"]: row["name"] for row in whatsapp.get_unread_messages(limit=50)}
+        self.assertEqual(unread[FRIEND_LID_JID], "Michel Sobrenome")
+        self.assertIn("Michel Sobrenome", whatsapp.get_last_interaction(FRIEND_PHONE))
+
+    def test_names_saved_by_another_account_are_never_used(self):
+        store = sqlite3.connect(self.whatsapp_db)
+        store.execute(
+            """INSERT INTO whatsmeow_contacts
+               (our_jid, their_jid, first_name, full_name, push_name, business_name)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            ("other@s.whatsapp.net", f"{STRANGER_PHONE}@s.whatsapp.net", "", "Alice De Outra Conta", "", ""),
+        )
+        store.commit()
+
+        self.assertEqual(whatsapp.search_contacts("Alice"), [])
+        self.assertEqual(whatsapp.list_chats(query="Alice"), [])
+        names = {chat.jid: chat.name for chat in whatsapp.list_chats(limit=50)}
+        self.assertEqual(names[STRANGER_LID_JID], f"+{STRANGER_PHONE}")
+
+        # Two accounts in the store: ambiguous, so no contact name is used at all.
+        store.execute("INSERT INTO whatsmeow_device (jid) VALUES ('other@s.whatsapp.net')")
+        store.commit()
+        store.close()
+        self.assertEqual(whatsapp.search_contacts("Michel"), [])
+        names = {chat.jid: chat.name for chat in whatsapp.list_chats(limit=50)}
+        self.assertEqual(names[FRIEND_LID_JID], f"+{FRIEND_PHONE}")
+
+    def test_many_matches_do_not_hide_the_contact_with_a_chat(self):
+        store = sqlite3.connect(self.whatsapp_db)
+        rows = []
+        for n in range(150):
+            phone = f"55119100{n:05d}"
+            rows.append(("me@s.whatsapp.net", f"{phone}@s.whatsapp.net", "", f"Aaa Michel {n}", "", ""))
+            rows.append(("me@s.whatsapp.net", f"9{n:014d}@lid", "", "", f"Michel {n}", ""))
+        store.executemany(
+            """INSERT INTO whatsmeow_contacts
+               (our_jid, their_jid, first_name, full_name, push_name, business_name)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            rows,
+        )
+        store.executemany(
+            "INSERT INTO whatsmeow_lid_map (lid, pn) VALUES (?, ?)",
+            [(f"9{n:014d}", f"55119100{n:05d}") for n in range(150)],
+        )
+        store.commit()
+        store.close()
+
+        contacts = whatsapp.search_contacts("Michel")
+        self.assertEqual(len(contacts), 50)
+        self.assertEqual(len({c.jid for c in contacts}), 50)
+        self.assertEqual(contacts[0].jid, FRIEND_PHONE_JID)
+        self.assertEqual([c.jid for c in whatsapp.list_chats(query="Michel")],
+                         ["120363000000000000@g.us", FRIEND_LID_JID])
+
+    def test_ranking_uses_latest_message_across_both_identities(self):
+        messages = sqlite3.connect(self.messages_db)
+        rows = [
+            # Old named phone chat; the recent messages are in the LID chat of setUp.
+            (FRIEND_PHONE_JID, "Michel Antigo", "2026-01-01T10:00:00-03:00", 0),
+        ]
+        for n in range(30):
+            # 30 people, each with a named phone chat and a named LID chat: 60 rows.
+            rows.append((f"55119200{n:05d}@s.whatsapp.net", f"Michel Par {n}", "2026-06-01T10:00:00-03:00", 0))
+            rows.append((f"8{n:014d}@lid", f"Michel Par {n}", "2026-06-02T10:00:00-03:00", 0))
+        messages.executemany(
+            "INSERT INTO chats (jid, name, last_message_time, unread_count) VALUES (?, ?, ?, ?)", rows)
+        messages.commit()
+        messages.close()
+        store = sqlite3.connect(self.whatsapp_db)
+        store.executemany(
+            "INSERT INTO whatsmeow_lid_map (lid, pn) VALUES (?, ?)",
+            [(f"8{n:014d}", f"55119200{n:05d}") for n in range(30)],
+        )
+        store.commit()
+        store.close()
+
+        contacts = whatsapp.search_contacts("Michel")
+
+        # 30 pairs + friend + the chat-less contact, one entry per person.
+        self.assertEqual(len(contacts), 32)
+        self.assertEqual(len({c.jid for c in contacts}), 32)
+        self.assertEqual(contacts[0].jid, FRIEND_PHONE_JID)
+        self.assertEqual(contacts[0].name, "Michel Sobrenome")
+        self.assertEqual(contacts[-1].jid, NO_CHAT_PHONE_JID)
+
+    def test_ranking_compares_instants_not_timestamp_text(self):
+        messages = sqlite3.connect(self.messages_db)
+        messages.executemany(
+            "INSERT INTO chats (jid, name, last_message_time, unread_count) VALUES (?, ?, ?, ?)",
+            [
+                # 10:00-03:00 is 13:00 UTC: later than 12:30+00:00 although it sorts first as text.
+                ("5511930000001@s.whatsapp.net", "Fuso Ana", "2026-12-01 10:00:00-03:00", 0),
+                ("5511930000002@s.whatsapp.net", "Fuso Bia", "2026-12-01 12:30:00+00:00", 0),
+                ("5511930000003@s.whatsapp.net", "Fuso Sem Data", None, 0),
+            ],
+        )
+        messages.commit()
+        messages.close()
+
+        self.assertEqual(
+            [c.name for c in whatsapp.search_contacts("Fuso")],
+            ["Fuso Ana", "Fuso Bia", "Fuso Sem Data"],
+        )
+
+    def test_placeholder_detection(self):
+        self.assertTrue(whatsapp._is_placeholder_name(OWN_LID, FRIEND_LID_JID))
+        self.assertTrue(whatsapp._is_placeholder_name("", FRIEND_LID_JID))
+        self.assertTrue(whatsapp._is_placeholder_name("+5511900000001"))
+        self.assertFalse(whatsapp._is_placeholder_name("8 Ball Shop", LID_JID))
 
 
 if __name__ == "__main__":

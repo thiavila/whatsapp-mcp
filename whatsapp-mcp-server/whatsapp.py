@@ -241,7 +241,9 @@ def _get_whatsmeow_contact_name(identity: ChatIdentity) -> Optional[str]:
                 NULLIF(first_name, '')
             )
             FROM whatsmeow_contacts
-            WHERE their_jid IN ({_in_clause(identity.aliases)})
+            WHERE our_jid = (SELECT jid FROM whatsmeow_device)
+              AND (SELECT COUNT(*) FROM whatsmeow_device) = 1
+              AND their_jid IN ({_in_clause(identity.aliases)})
             ORDER BY
                 CASE WHEN business_name IS NOT NULL AND business_name != '' THEN 0 ELSE 1 END,
                 their_jid
@@ -254,6 +256,132 @@ def _get_whatsmeow_contact_name(identity: ChatIdentity) -> Optional[str]:
     finally:
         if 'conn' in locals():
             conn.close()
+
+def _is_direct_jid(jid: str) -> bool:
+    return bool(jid) and "@" in jid and jid.rsplit("@", 1)[1] in (PN_SERVER, LID_SERVER)
+
+
+def _is_placeholder_name(name: Optional[str], jid: str = "") -> bool:
+    """True when a stored chat name is only an identifier (phone number or LID).
+
+    The bridge used to fall back to the message sender's user id when whatsmeow
+    had no address-book entry under the chat JID. For LID chats that stored the
+    peer's LID, or our own LID when the first message was outgoing.
+    """
+    value = (name or "").strip()
+    if not value or value == jid or value == jid.split("@", 1)[0]:
+        return True
+    return value.lstrip("+").isdigit()
+
+
+def _account_jid(cursor) -> Optional[str]:
+    """JID of the single account in the whatsmeow store.
+
+    whatsmeow keys contacts by (our_jid, their_jid). Names are read only for
+    the bridge's own account; with no device, or more than one, the account is
+    ambiguous and no contact name is used at all, so a name saved by another
+    account can never label (and select) a JID here.
+    """
+    cursor.execute("SELECT jid FROM whatsmeow_device LIMIT 2")
+    rows = cursor.fetchall()
+    return rows[0][0] if len(rows) == 1 else None
+
+
+def _contact_display_name(identity: ChatIdentity) -> Optional[str]:
+    """Best human name for a direct contact across its PN and LID aliases.
+
+    The address-book name wins. whatsmeow keeps it under the phone-number JID
+    while recent chats arrive under the LID, so both aliases are consulted.
+    """
+    try:
+        conn = sqlite3.connect(f"file:{WHATSAPP_DB_PATH}?mode=ro", uri=True)
+        cursor = conn.cursor()
+        account = _account_jid(cursor)
+        if not account:
+            return None
+        cursor.execute(f"""
+            SELECT full_name, business_name, push_name, first_name
+            FROM whatsmeow_contacts
+            WHERE our_jid = ? AND their_jid IN ({_in_clause(identity.aliases)})
+            ORDER BY their_jid
+        """, (account, *identity.aliases))
+        rows = cursor.fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        if 'conn' in locals():
+            conn.close()
+    for column in range(4):
+        for row in rows:
+            value = (row[column] or "").strip()
+            if value:
+                return value
+    return None
+
+
+def chat_display_name(jid: str, stored_name: Optional[str]) -> Optional[str]:
+    """Name to show for a chat: the stored one unless it is a bare identifier."""
+    if not _is_direct_jid(jid) or not _is_placeholder_name(stored_name, jid):
+        return stored_name
+    identity = resolve_chat_identity(jid)
+    name = _contact_display_name(identity)
+    if name:
+        return name
+    if identity.phone_number:
+        return f"+{identity.phone_number}"
+    return stored_name
+
+
+def _contacts_matching(query: str) -> List[ChatIdentity]:
+    """Every direct contact of this account whose name (or JID) contains the query.
+
+    One identity per person: a contact stored under both its phone-number JID
+    and its LID is returned once. Nothing is cut off here; callers rank and
+    paginate after joining with the chats.
+    """
+    pattern = f"%{query}%"
+    user = "substr(c.their_jid, 1, instr(c.their_jid, '@') - 1)"
+    try:
+        conn = sqlite3.connect(f"file:{WHATSAPP_DB_PATH}?mode=ro", uri=True)
+        cursor = conn.cursor()
+        account = _account_jid(cursor)
+        if not account:
+            return []
+        cursor.execute(f"""
+            SELECT c.their_jid, COALESCE(by_lid.lid, by_pn.lid), COALESCE(by_lid.pn, by_pn.pn)
+            FROM whatsmeow_contacts c
+            LEFT JOIN whatsmeow_lid_map by_lid
+              ON c.their_jid LIKE '%@lid' AND by_lid.lid = {user}
+            LEFT JOIN whatsmeow_lid_map by_pn
+              ON c.their_jid LIKE '%@s.whatsapp.net' AND by_pn.pn = {user}
+            WHERE c.our_jid = ?
+              AND (c.their_jid LIKE '%@s.whatsapp.net' OR c.their_jid LIKE '%@lid')
+              AND (LOWER(c.full_name) LIKE LOWER(?) OR LOWER(c.first_name) LIKE LOWER(?)
+                   OR LOWER(c.push_name) LIKE LOWER(?) OR LOWER(c.business_name) LIKE LOWER(?)
+                   OR c.their_jid LIKE ?)
+            ORDER BY c.their_jid
+        """, (account, pattern, pattern, pattern, pattern, pattern))
+        rows = cursor.fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        if 'conn' in locals():
+            conn.close()
+
+    identities: Dict[str, ChatIdentity] = {}
+    for their_jid, lid, phone_number in rows:
+        user_part, server = their_jid.split("@", 1)
+        if server == LID_SERVER:
+            lid = lid or user_part
+        else:
+            phone_number = phone_number or user_part
+        phone_jid = f"{phone_number}@{PN_SERVER}" if phone_number else None
+        lid_jid = f"{lid}@{LID_SERVER}" if lid else None
+        aliases = tuple(jid for jid in (phone_jid, lid_jid) if jid)
+        canonical = phone_jid or lid_jid
+        identities.setdefault(canonical, ChatIdentity(canonical, phone_number, phone_jid, lid_jid, aliases))
+    return list(identities.values())
+
 
 def get_sender_name(sender_jid: str) -> str:
     try:
@@ -408,7 +536,7 @@ def list_messages(
             message = Message(
                 timestamp=datetime.fromisoformat(msg[0]),
                 sender=msg[1],
-                chat_name=msg[2],
+                chat_name=chat_display_name(msg[5], msg[2]),
                 content=msg[3],
                 is_from_me=msg[4],
                 chat_jid=msg[5],
@@ -479,7 +607,7 @@ def get_message_context(
         target_message = Message(
             timestamp=datetime.fromisoformat(msg_data[0]),
             sender=msg_data[1],
-            chat_name=msg_data[2],
+            chat_name=chat_display_name(msg_data[5], msg_data[2]),
             content=msg_data[3],
             is_from_me=msg_data[4],
             chat_jid=msg_data[5],
@@ -505,7 +633,7 @@ def get_message_context(
             before_messages.append(Message(
                 timestamp=datetime.fromisoformat(msg[0]),
                 sender=msg[1],
-                chat_name=msg[2],
+                chat_name=chat_display_name(msg[5], msg[2]),
                 content=msg[3],
                 is_from_me=msg[4],
                 chat_jid=msg[5],
@@ -528,7 +656,7 @@ def get_message_context(
             after_messages.append(Message(
                 timestamp=datetime.fromisoformat(msg[0]),
                 sender=msg[1],
-                chat_name=msg[2],
+                chat_name=chat_display_name(msg[5], msg[2]),
                 content=msg[3],
                 is_from_me=msg[4],
                 chat_jid=msg[5],
@@ -588,10 +716,18 @@ def list_chats(
         params = []
         
         if query:
+            # Chats stored under a bare identifier are still found by the
+            # contact's name: match the JIDs of every contact whose name fits.
             aliases = resolve_chat_identity(query).aliases
+            cursor.execute("CREATE TEMP TABLE contact_match (jid TEXT PRIMARY KEY)")
+            cursor.executemany(
+                "INSERT OR IGNORE INTO contact_match (jid) VALUES (?)",
+                [(jid,) for identity in _contacts_matching(query) for jid in identity.aliases],
+            )
             where_clauses.append(
                 f"(LOWER(chats.name) LIKE LOWER(?) OR chats.jid LIKE ? "
-                f"OR chats.jid IN ({_in_clause(aliases)}))"
+                f"OR chats.jid IN ({_in_clause(aliases)}) "
+                f"OR chats.jid IN (SELECT jid FROM temp.contact_match))"
             )
             params.extend([f"%{query}%", f"%{query}%", *aliases])
             
@@ -614,7 +750,7 @@ def list_chats(
         for chat_data in chats:
             chat = Chat(
                 jid=chat_data[0],
-                name=chat_data[1],
+                name=chat_display_name(chat_data[0], chat_data[1]),
                 last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
                 last_message=chat_data[3],
                 last_sender=chat_data[4],
@@ -632,48 +768,99 @@ def list_chats(
             conn.close()
 
 
+def _load_lid_map() -> Tuple[Dict[str, str], Dict[str, str]]:
+    """The whole LID<->phone map as (lid -> pn, pn -> lid), for bulk resolution."""
+    try:
+        conn = sqlite3.connect(f"file:{WHATSAPP_DB_PATH}?mode=ro", uri=True)
+        rows = conn.execute("SELECT lid, pn FROM whatsmeow_lid_map").fetchall()
+    except sqlite3.Error:
+        return {}, {}
+    finally:
+        if 'conn' in locals():
+            conn.close()
+    return {lid: pn for lid, pn in rows}, {pn: lid for lid, pn in rows}
+
+
 def search_contacts(query: str) -> List[Contact]:
-    """Search contacts by name or phone number."""
+    """Search contacts by name or phone number.
+
+    Looks at the chats and at whatsmeow's contact store, so a contact is found
+    by its address-book or profile name even when the chat was stored under a
+    bare phone number or LID, or when there is no chat with it yet.
+
+    Every candidate is reduced to one person (phone-number JID and LID are the
+    same person) and ranked by the latest message across both identities
+    before the list is cut to 50.
+    """
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
-        
-        # Split query into characters to support partial matching
-        search_pattern = '%' +query + '%'
-        
-        identity = resolve_chat_identity(query)
+
+        search_pattern = '%' + query + '%'
+        query_identity = resolve_chat_identity(query)
         cursor.execute(f"""
-            SELECT DISTINCT 
-                jid,
-                name,
-                last_message_time
+            SELECT jid, name
             FROM chats
             WHERE 
                 ((LOWER(name) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?))
-                OR jid IN ({_in_clause(identity.aliases)}))
+                OR jid IN ({_in_clause(query_identity.aliases)}))
                 AND jid NOT LIKE '%@g.us'
             ORDER BY last_message_time DESC, name, jid
-            LIMIT 50
-        """, (search_pattern, search_pattern, *identity.aliases))
-        
-        contacts = cursor.fetchall()
-        
+        """, (search_pattern, search_pattern, *query_identity.aliases))
+        chat_rows = cursor.fetchall()
+
+        # julianday() turns the stored timestamps into instants: they carry
+        # different UTC offsets, so comparing them as text would misorder them.
+        cursor.execute("SELECT jid, name, julianday(last_message_time) FROM chats WHERE jid NOT LIKE '%@g.us'")
+        chats = {jid: (name, instant or 0.0) for jid, name, instant in cursor.fetchall()}
+
+        pn_by_lid, lid_by_pn = _load_lid_map()
+
+        def aliases_of(jid: str) -> Tuple[str, Optional[str], Tuple[str, ...]]:
+            """(canonical JID, phone number, aliases) without a query per row."""
+            if not _is_direct_jid(jid):
+                return jid, None, (jid,)
+            user, server = jid.split("@", 1)
+            phone = pn_by_lid.get(user) if server == LID_SERVER else user
+            lid = user if server == LID_SERVER else lid_by_pn.get(user)
+            phone_jid = f"{phone}@{PN_SERVER}" if phone else None
+            lid_jid = f"{lid}@{LID_SERVER}" if lid else None
+            aliases = tuple(j for j in (phone_jid, lid_jid) if j)
+            return phone_jid or lid_jid, phone, aliases
+
+        # canonical JID -> (phone number, aliases)
+        people: Dict[str, Tuple[Optional[str], Tuple[str, ...]]] = {}
+        for jid, _ in chat_rows:
+            canonical, phone, aliases = aliases_of(jid)
+            people.setdefault(canonical, (phone, aliases))
+        for match in _contacts_matching(query):
+            people.setdefault(match.canonical_jid, (match.phone_number, match.aliases))
+
+        def last_message(canonical: str) -> float:
+            return max((chats[j][1] for j in people[canonical][1] if j in chats), default=0.0)
+
+        ordered = sorted(people)
+        ordered.sort(key=last_message, reverse=True)
+
         result = []
-        seen = set()
-        for contact_data in contacts:
-            resolved = resolve_chat_identity(contact_data[0])
-            if resolved.canonical_jid in seen:
-                continue
-            seen.add(resolved.canonical_jid)
-            contact = Contact(
-                phone_number=resolved.phone_number or contact_data[0].split('@')[0],
-                name=contact_data[1],
-                jid=resolved.canonical_jid,
-            )
-            result.append(contact)
-            
+        for canonical in ordered[:50]:
+            phone, aliases = people[canonical]
+            name = None
+            if _is_direct_jid(canonical):
+                name = _contact_display_name(ChatIdentity(canonical, phone, None, None, aliases))
+            if not name:
+                # Stored chat names, most recent alias first, skipping bare identifiers.
+                stored = sorted((chats[j] for j in aliases if j in chats), key=lambda c: c[1], reverse=True)
+                name = next((n for n, _ in stored if not _is_placeholder_name(n)), None)
+            if not name:
+                name = f"+{phone}" if phone else next((chats[j][0] for j in aliases if j in chats), None)
+            result.append(Contact(
+                phone_number=phone or canonical.split('@')[0],
+                name=name,
+                jid=canonical,
+            ))
         return result
-        
+
     except sqlite3.Error as e:
         print(f"Database error: {e}")
         return []
@@ -718,7 +905,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
         for chat_data in chats:
             chat = Chat(
                 jid=chat_data[0],
-                name=chat_data[1],
+                name=chat_display_name(chat_data[0], chat_data[1]),
                 last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
                 last_message=chat_data[3],
                 last_sender=chat_data[4],
@@ -770,7 +957,7 @@ def get_last_interaction(jid: str) -> str:
         message = Message(
             timestamp=datetime.fromisoformat(msg_data[0]),
             sender=msg_data[1],
-            chat_name=msg_data[2],
+            chat_name=chat_display_name(msg_data[5], msg_data[2]),
             content=msg_data[3],
             is_from_me=msg_data[4],
             chat_jid=msg_data[5],
@@ -822,7 +1009,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
             
         return Chat(
             jid=chat_data[0],
-            name=chat_data[1],
+            name=chat_display_name(chat_data[0], chat_data[1]),
             last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
             last_message=chat_data[3],
             last_sender=chat_data[4],
@@ -867,7 +1054,7 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
             
         return Chat(
             jid=chat_data[0],
-            name=chat_data[1],
+            name=chat_display_name(chat_data[0], chat_data[1]),
             last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
             last_message=chat_data[3],
             last_sender=chat_data[4],
@@ -1487,7 +1674,7 @@ def get_unread_messages(limit: int = 10) -> List[Dict[str, Any]]:
             jid, name, last_time, unread_count, last_msg, last_sender, last_is_from_me = row
             result.append({
                 "jid": jid,
-                "name": name,
+                "name": chat_display_name(jid, name),
                 "last_message_time": last_time,
                 "unread_count": unread_count,
                 "unread_count_unknown": unread_count == -1,
