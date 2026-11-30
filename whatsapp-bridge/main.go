@@ -1831,6 +1831,20 @@ func main() {
 
 // GetChatName determines the appropriate name for a chat based on JID and other info
 func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types.JID, chatJID string, conversation interface{}, sender string, logger waLog.Logger) string {
+	if isDirectChat(jid) {
+		var contacts contactGetter
+		var lids lidMapper
+		if client != nil && client.Store != nil {
+			if client.Store.Contacts != nil {
+				contacts = client.Store.Contacts
+			}
+			if client.Store.LIDs != nil {
+				lids = client.Store.LIDs
+			}
+		}
+		return resolveDirectChatName(context.Background(), messageStore, contacts, lids, jid)
+	}
+
 	// First, check if chat already exists in database with a name
 	var existingName string
 	err := messageStore.db.QueryRow("SELECT name FROM chats WHERE jid = ?", chatJID).Scan(&existingName)
@@ -1891,7 +1905,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 		logger.Infof("Using group name: %s", name)
 	} else {
-		// This is an individual contact
+		// Not a group nor a one-to-one chat (newsletter, broadcast, bot...)
 		logger.Infof("Getting name for contact: %s", chatJID)
 
 		// Just use contact info (full name)

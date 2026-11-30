@@ -445,6 +445,11 @@ class PartialCutoverReconcileTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'writable|digest'):
                 reconcile.validate_runtime_generation(generation,digest)
 
+    # Runs the assembler from the pinned Hermes checkout, which exists only on
+    # the Hermes VM; anywhere else (GitHub runners, the Mac) there is nothing to run.
+    @unittest.skipUnless(
+        (Path(reconcile.INCIDENT_CANDIDATE_ROOT)/'scripts/build/agent.py').is_file(),
+        'needs the pinned Hermes checkout at INCIDENT_CANDIDATE_ROOT (Hermes VM only)')
     def test_official_assembler_builds_root_payload_and_internalizes_venv_links(self):
         with tempfile.TemporaryDirectory() as tmp:
             out=Path(tmp)/'payload';out.mkdir()
