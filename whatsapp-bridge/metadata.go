@@ -27,6 +27,7 @@ type MessageMeta struct {
 	PushName        string
 	MentionedJIDs   []string
 	QuotedMessageID string
+	QuotedMetadata  quotedMetadata
 	IsForwarded     bool
 }
 
@@ -41,6 +42,7 @@ var messageColumnMigrations = []struct{ table, column, ddl string }{
 	{"messages", "push_name", "ALTER TABLE messages ADD COLUMN push_name TEXT"},
 	{"messages", "mentioned_jids", "ALTER TABLE messages ADD COLUMN mentioned_jids TEXT"},
 	{"messages", "quoted_message_id", "ALTER TABLE messages ADD COLUMN quoted_message_id TEXT"},
+	{"messages", "quoted_metadata", "ALTER TABLE messages ADD COLUMN quoted_metadata TEXT"},
 	{"messages", "is_forwarded", "ALTER TABLE messages ADD COLUMN is_forwarded BOOLEAN DEFAULT FALSE"},
 	{"messages", "edited_at", "ALTER TABLE messages ADD COLUMN edited_at TIMESTAMP"},
 	{"messages", "revoked_at", "ALTER TABLE messages ADD COLUMN revoked_at TIMESTAMP"},
@@ -137,11 +139,7 @@ func extractMessageMeta(info types.MessageInfo, msg *waProto.Message) MessageMet
 	if !info.SenderAlt.IsEmpty() {
 		meta.SenderAltJID = info.SenderAlt.ToNonAD().String()
 	}
-	if ctx := messageContextInfo(msg); ctx != nil {
-		meta.MentionedJIDs = ctx.GetMentionedJID()
-		meta.QuotedMessageID = ctx.GetStanzaID()
-		meta.IsForwarded = ctx.GetIsForwarded()
-	}
+	meta.setContext(msg)
 	return meta
 }
 
@@ -171,11 +169,7 @@ func historyMessageMeta(client *whatsmeow.Client, chat types.JID, webMsg *waWeb.
 	case chat.Server != types.GroupServer:
 		meta.SenderJID = chat.ToNonAD().String()
 	}
-	if ctx := messageContextInfo(webMsg.GetMessage()); ctx != nil {
-		meta.MentionedJIDs = ctx.GetMentionedJID()
-		meta.QuotedMessageID = ctx.GetStanzaID()
-		meta.IsForwarded = ctx.GetIsForwarded()
-	}
+	meta.setContext(webMsg.GetMessage())
 	return meta
 }
 
