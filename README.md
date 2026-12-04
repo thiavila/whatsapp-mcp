@@ -350,6 +350,7 @@ senders reliably in groups:
 | `push_name` | Display name chosen by the sender. **Not verified.** |
 | `mentioned_jids` | JSON array of mentioned JIDs, or `NULL`. |
 | `quoted_message_id` | ID of the message being replied to, or `NULL`. |
+| `quoted_metadata` | JSON with the quoted chat and participant when supplied, plus the embedded preview when available. |
 | `is_forwarded` | Whether WhatsApp marked the message as forwarded. |
 | `edited_at` / `revoked_at` | Time of the latest edit / deletion seen for this message. |
 
@@ -364,6 +365,33 @@ time the new bridge starts; rows stored earlier keep `NULL` metadata.
 `POST /api/send` returns the WhatsApp `message_id` and server `timestamp` of
 the sent message alongside `success` and `message`; the `send_message` MCP
 tool passes them through.
+
+### Read a WhatsApp reply
+
+- `list_messages` adds a `Reply:` line with the reply's own message ID and
+  chat JID, the quoted message's ID and chat JID, and the participant JID
+  when WhatsApp supplied it. A quoted chat inferred from the reply itself
+  is marked with `chat_jid_inferred`.
+- Use the reply's `message_id` and `chat_jid` with `get_message_context`.
+  The target's `quoted_message.original` contains the original's stored
+  content (including its caption when captured), media type and exact
+  stored key when the original exists. Use that key with `download_media`
+  to retrieve the full attachment from the cache or WhatsApp when available.
+- If the original is absent, `original` is null. The separate `preview`
+  can still contain the embedded text or caption and media type. Pass
+  `include_quote_thumbnail: true` to `get_message_context` for the embedded
+  JPEG (base64, at most 32 KiB before encoding) when supplied. A preview is
+  a snapshot carried by the reply.
+
+The bridge captures these fields from incoming message events and supported
+messages delivered by history sync. Older replies with only a stored quote ID
+can resolve an original in the same chat (including known phone/LID aliases),
+but their omitted protocol fields and preview cannot be reconstructed from the
+SQLite row alone. Rows without a quote ID carry no recoverable link, and old
+image rows may lack a caption. A future sync can enrich records WhatsApp
+actually delivers again. The tools do not request a historical backfill or
+fetch missing messages by ID from WhatsApp; neighboring messages are only
+chronological context.
 
 ## Message sending and typing delay
 

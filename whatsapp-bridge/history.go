@@ -51,10 +51,7 @@ func historyConversationMessages(conv *waHistorySync.Conversation, chat types.JI
 		timestamp := time.Unix(int64(ts), 0)
 
 		msg := web.GetMessage()
-		content := extractTextContent(msg)
-		if content == "" {
-			content = mediaCaption(msg)
-		}
+		content := messageTextOrCaption(msg)
 		var m historyMessage
 		if msg != nil {
 			m.MediaType, m.Filename, m.URL, m.MediaKey, m.FileSHA256, m.FileEncSHA256, m.FileLength = extractMediaInfo(msg)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/binary"
@@ -229,11 +230,14 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 	_, err = tx.Exec(
 		`INSERT INTO messages
 		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, is_read,
-		 sender_jid, sender_alt_jid, push_name, mentioned_jids, quoted_message_id, is_forwarded)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 sender_jid, sender_alt_jid, push_name, mentioned_jids, quoted_message_id, is_forwarded, quoted_metadata)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (id, chat_jid) DO UPDATE SET
 			sender = excluded.sender,
-			content = CASE WHEN messages.edited_at IS NULL THEN excluded.content ELSE messages.content END,
+			content = CASE
+				WHEN messages.edited_at IS NOT NULL THEN messages.content
+				WHEN excluded.content = '' AND excluded.media_type <> '' THEN messages.content
+				ELSE excluded.content END,
 			timestamp = excluded.timestamp,
 			is_from_me = excluded.is_from_me,
 			media_type = excluded.media_type,
@@ -249,10 +253,21 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 			push_name = COALESCE(excluded.push_name, messages.push_name),
 			mentioned_jids = COALESCE(excluded.mentioned_jids, messages.mentioned_jids),
 			quoted_message_id = COALESCE(excluded.quoted_message_id, messages.quoted_message_id),
+			quoted_metadata = CASE
+				WHEN excluded.quoted_message_id IS NULL THEN messages.quoted_metadata
+				WHEN excluded.quoted_message_id IS NOT messages.quoted_message_id THEN excluded.quoted_metadata
+				WHEN excluded.quoted_metadata IS NULL OR messages.quoted_metadata IS NULL
+					THEN COALESCE(excluded.quoted_metadata, messages.quoted_metadata)
+				WHEN json_extract(excluded.quoted_metadata, '$.chat_jid') <>
+				     json_extract(messages.quoted_metadata, '$.chat_jid')
+				  OR json_extract(excluded.quoted_metadata, '$.participant_jid') <>
+				     json_extract(messages.quoted_metadata, '$.participant_jid')
+					THEN excluded.quoted_metadata
+				ELSE json_patch(messages.quoted_metadata, excluded.quoted_metadata) END,
 			is_forwarded = MAX(COALESCE(excluded.is_forwarded, 0), COALESCE(messages.is_forwarded, 0))`,
 		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, false,
 		nullableString(meta.SenderJID), nullableString(meta.SenderAltJID), nullableString(meta.PushName),
-		meta.mentionedJSON(), nullableString(meta.QuotedMessageID), meta.IsForwarded,
+		meta.mentionedJSON(), nullableString(meta.QuotedMessageID), meta.IsForwarded, meta.QuotedMetadata.sqlValue(),
 	)
 	if err != nil {
 		return err
@@ -660,19 +675,19 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 	// Check for image message
 	if img := msg.GetImageMessage(); img != nil {
 		return "image", "image_" + time.Now().Format("20060102_150405") + ".jpg",
-			img.GetURL(), img.GetMediaKey(), img.GetFileSHA256(), img.GetFileEncSHA256(), img.GetFileLength()
+			cmp.Or(img.GetDirectPath(), img.GetURL()), img.GetMediaKey(), img.GetFileSHA256(), img.GetFileEncSHA256(), img.GetFileLength()
 	}
 
 	// Check for video message
 	if vid := msg.GetVideoMessage(); vid != nil {
 		return "video", "video_" + time.Now().Format("20060102_150405") + ".mp4",
-			vid.GetURL(), vid.GetMediaKey(), vid.GetFileSHA256(), vid.GetFileEncSHA256(), vid.GetFileLength()
+			cmp.Or(vid.GetDirectPath(), vid.GetURL()), vid.GetMediaKey(), vid.GetFileSHA256(), vid.GetFileEncSHA256(), vid.GetFileLength()
 	}
 
 	// Check for audio message
 	if aud := msg.GetAudioMessage(); aud != nil {
 		return "audio", "audio_" + time.Now().Format("20060102_150405") + ".ogg",
-			aud.GetURL(), aud.GetMediaKey(), aud.GetFileSHA256(), aud.GetFileEncSHA256(), aud.GetFileLength()
+			cmp.Or(aud.GetDirectPath(), aud.GetURL()), aud.GetMediaKey(), aud.GetFileSHA256(), aud.GetFileEncSHA256(), aud.GetFileLength()
 	}
 
 	// Check for document message
@@ -682,7 +697,7 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 			filename = "document_" + time.Now().Format("20060102_150405")
 		}
 		return "document", filename,
-			doc.GetURL(), doc.GetMediaKey(), doc.GetFileSHA256(), doc.GetFileEncSHA256(), doc.GetFileLength()
+			cmp.Or(doc.GetDirectPath(), doc.GetURL()), doc.GetMediaKey(), doc.GetFileSHA256(), doc.GetFileEncSHA256(), doc.GetFileLength()
 	}
 
 	return "", "", "", nil, nil, nil, 0
@@ -879,7 +894,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	}
 
 	// Extract text content
-	content := extractTextContent(msg.Message)
+	content := messageTextOrCaption(msg.Message)
 
 	// Extract media info
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)
@@ -1235,7 +1250,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 
 	fmt.Printf("Attempting to download media for message %s in chat %s...\n", messageID, chatJID)
 
-	// Extract direct path from URL
+	// New rows can already carry a direct path in the legacy URL column.
 	directPath := extractDirectPathFromURL(url)
 
 	// Create a downloader that implements DownloadableMessage
@@ -1283,6 +1298,9 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 
 // Extract direct path from a WhatsApp media URL
 func extractDirectPathFromURL(url string) string {
+	if strings.HasPrefix(url, "/") {
+		return url
+	}
 	// The direct path includes WhatsApp's signed query parameters. Dropping
 	// them makes DownloadMediaWithPath build an invalid CDN request (HTTP 403).
 	// Example URL: https://mmg.whatsapp.net/v/t62.7118-24/file.enc?ccb=11-4&oh=...

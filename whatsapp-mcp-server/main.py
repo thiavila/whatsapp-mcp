@@ -124,7 +124,10 @@ def list_messages(
     context_after: int = 1
 ) -> List[Dict[str, Any]]:
     """Get WhatsApp messages matching specified criteria with optional context.
-    
+
+    Replies include the reply's ID/chat and the quoted message reference.
+    Use get_message_context on the reply to resolve the original or see its preview.
+
     Args:
         after: Optional ISO-8601 formatted string to only return messages after this date
         before: Optional ISO-8601 formatted string to only return messages before this date
@@ -224,16 +227,24 @@ def get_last_interaction(jid: str) -> str:
 def get_message_context(
     message_id: str,
     before: int = 5,
-    after: int = 5
+    after: int = 5,
+    chat_jid: Optional[str] = None,
+    include_quote_thumbnail: bool = False,
 ) -> Dict[str, Any]:
-    """Get context around a specific WhatsApp message.
+    """Get context around a WhatsApp message, including its quote when available.
+
+    For replies, quoted_message.original contains the locally stored original
+    when found. Use its message_id and chat_jid with download_media for full media.
+    An embedded preview may be available even when the original is missing.
     
     Args:
         message_id: The ID of the message to get context for
         before: Number of messages to include before the target message (default 5)
         after: Number of messages to include after the target message (default 5)
+        chat_jid: Chat JID from the listing or quote, to scope the lookup by chat
+        include_quote_thumbnail: Include the target's embedded JPEG preview as base64 when available
     """
-    context = whatsapp_get_message_context(message_id, before, after)
+    context = whatsapp_get_message_context(message_id, before, after, chat_jid, include_quote_thumbnail)
     return context
 
 @tool

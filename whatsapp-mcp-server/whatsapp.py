@@ -120,6 +120,7 @@ class Message:
     id: str
     chat_name: Optional[str] = None
     media_type: Optional[str] = None
+    quoted_message: Optional[Dict[str, Any]] = None
 
 @dataclass
 class Chat:
@@ -193,10 +194,9 @@ def resolve_chat_identity(identifier: str) -> ChatIdentity:
     try:
         conn = sqlite3.connect(f"file:{WHATSAPP_DB_PATH}?mode=ro", uri=True)
         cursor = conn.cursor()
-        cursor.execute(
-            "SELECT lid, pn FROM whatsmeow_lid_map WHERE lid = ? OR pn = ? LIMIT 1",
-            (user, user),
-        )
+        # Phone and LID are separate namespaces even if their user parts match.
+        key = "lid" if server == LID_SERVER else "pn"
+        cursor.execute(f"SELECT lid, pn FROM whatsmeow_lid_map WHERE {key} = ?", (user,))
         mapping = cursor.fetchone()
         if mapping:
             lid, phone_number = mapping
@@ -433,6 +433,75 @@ def get_sender_name(sender_jid: str) -> str:
         if 'conn' in locals():
             conn.close()
 
+def _message_columns(cursor: sqlite3.Cursor) -> str:
+    # An MCP client may start before the bridge has upgraded its database.
+    columns = {row[1] for row in cursor.execute("PRAGMA table_info(messages)")}
+    quote_columns = [
+        f"messages.{name}" if name in columns else "NULL"
+        for name in ("quoted_message_id", "quoted_metadata")
+    ]
+    return (
+        "messages.timestamp, messages.sender, chats.name, messages.content, "
+        "messages.is_from_me, messages.chat_jid, messages.id, messages.media_type, "
+        + ", ".join(quote_columns)
+    )
+
+
+def _message_from_row(row: tuple, include_quote_thumbnail: bool = False) -> Message:
+    timestamp, sender, name, content, from_me, chat_jid, message_id, media, quote_id, metadata = row
+    quote = None
+    if quote_id:
+        details = json.loads(metadata) if metadata else {}
+        quote = {
+            "message_id": quote_id,
+            "chat_jid": details.get("chat_jid") or chat_jid,
+            "chat_jid_inferred": not details.get("chat_jid"),
+        }
+        if details.get("participant_jid"):
+            quote["participant_jid"] = details["participant_jid"]
+        preview = {key: details[key] for key in ("content", "media_type") if details.get(key)}
+        if thumbnail := details.get("thumbnail_base64"):
+            preview["thumbnail_available"] = True
+            if include_quote_thumbnail:
+                preview["thumbnail_base64"] = thumbnail
+                preview["thumbnail_mime_type"] = "image/jpeg"
+        if preview:
+            quote["preview"] = preview
+
+    return Message(
+        timestamp=datetime.fromisoformat(timestamp),
+        sender=sender,
+        chat_name=chat_display_name(chat_jid, name),
+        content=content,
+        is_from_me=from_me,
+        chat_jid=chat_jid,
+        id=message_id,
+        media_type=media,
+        quoted_message=quote,
+    )
+
+
+def _quoted_original(cursor: sqlite3.Cursor, quote: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    jid = quote["chat_jid"]
+    aliases = resolve_chat_identity(jid).aliases
+    row = cursor.execute(f"""
+        SELECT id, chat_jid, content, media_type
+        FROM messages
+        WHERE id = ? AND chat_jid IN ({_in_clause(aliases)})
+        ORDER BY (chat_jid = ?) DESC, timestamp DESC
+        LIMIT 1
+    """, (quote["message_id"], *aliases, jid)).fetchone()
+    if row is None:
+        return None
+    message_id, stored_chat_jid, content, media_type = row
+    return {
+        "message_id": message_id,
+        "chat_jid": stored_chat_jid,
+        "content": content,
+        "media_type": media_type,
+    }
+
+
 def format_message(message: Message, show_chat_info: bool = True) -> None:
     """Print a single message with consistent formatting."""
     output = ""
@@ -449,6 +518,10 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
     try:
         sender_name = get_sender_name(message.sender) if not message.is_from_me else "Me"
         output += f"From: {sender_name}: {content_prefix}{message.content}\n"
+        if message.quoted_message:
+            reply = {"message_id": message.id, "chat_jid": message.chat_jid,
+                     "quoted_message": message.quoted_message}
+            output += f"Reply: {json.dumps(reply, ensure_ascii=False)}\n"
     except Exception as e:
         print(f"Error formatting message: {e}")
     return output
@@ -481,7 +554,7 @@ def list_messages(
         cursor = conn.cursor()
         
         # Build base query
-        query_parts = ["SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type FROM messages"]
+        query_parts = [f"SELECT {_message_columns(cursor)} FROM messages"]
         query_parts.append("JOIN chats ON messages.chat_jid = chats.jid")
         where_clauses = []
         params = []
@@ -529,22 +602,8 @@ def list_messages(
         params.extend([limit, offset])
         
         cursor.execute(" ".join(query_parts), tuple(params))
-        messages = cursor.fetchall()
-        
-        result = []
-        for msg in messages:
-            message = Message(
-                timestamp=datetime.fromisoformat(msg[0]),
-                sender=msg[1],
-                chat_name=chat_display_name(msg[5], msg[2]),
-                content=msg[3],
-                is_from_me=msg[4],
-                chat_jid=msg[5],
-                id=msg[6],
-                media_type=msg[7]
-            )
-            result.append(message)
-            
+        result = [_message_from_row(row) for row in cursor.fetchall()]
+
         if include_context and result:
             # Add context for each message
             messages_with_context = []
@@ -554,6 +613,7 @@ def list_messages(
                     context_before,
                     context_after,
                     chat_jid=msg.chat_jid,
+                    resolve_quote=False,
                 )
                 messages_with_context.extend(context.before)
                 messages_with_context.append(context.message)
@@ -577,99 +637,58 @@ def get_message_context(
     before: int = 5,
     after: int = 5,
     chat_jid: Optional[str] = None,
+    include_quote_thumbnail: bool = False,
+    *,
+    resolve_quote: bool = True,
 ) -> MessageContext:
-    """Get context around a specific message."""
+    """Get context around a specific message and resolve its quoted original."""
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
-        
-        # Get the target message first
-        target_where = ["messages.id = ?"]
+        select = f"""
+            SELECT {_message_columns(cursor)}
+            FROM messages
+            JOIN chats ON messages.chat_jid = chats.jid
+        """
+        target_where = "messages.id = ?"
+        target_order = "messages.timestamp DESC"
         target_params: List[Any] = [message_id]
         if chat_jid:
-            target_aliases = resolve_chat_identity(chat_jid).aliases
-            target_where.append(f"messages.chat_jid IN ({_in_clause(target_aliases)})")
-            target_params.extend(target_aliases)
+            aliases = resolve_chat_identity(chat_jid).aliases
+            target_where += f" AND messages.chat_jid IN ({_in_clause(aliases)})"
+            target_order = "(messages.chat_jid = ?) DESC, " + target_order
+            target_params.extend((*aliases, chat_jid))
 
-        cursor.execute(f"""
-            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.chat_jid, messages.media_type
-            FROM messages
-            JOIN chats ON messages.chat_jid = chats.jid
-            WHERE {" AND ".join(target_where)}
-            ORDER BY messages.timestamp DESC
+        row = cursor.execute(f"""
+            {select} WHERE {target_where}
+            ORDER BY {target_order}
             LIMIT 1
-        """, tuple(target_params))
-        msg_data = cursor.fetchone()
-        
-        if not msg_data:
+        """, target_params).fetchone()
+        if row is None:
             raise ValueError(f"Message with ID {message_id} not found")
-            
-        target_message = Message(
-            timestamp=datetime.fromisoformat(msg_data[0]),
-            sender=msg_data[1],
-            chat_name=chat_display_name(msg_data[5], msg_data[2]),
-            content=msg_data[3],
-            is_from_me=msg_data[4],
-            chat_jid=msg_data[5],
-            id=msg_data[6],
-            media_type=msg_data[8]
-        )
-        
-        # Get messages before
-        context_aliases = resolve_chat_identity(msg_data[7]).aliases
-        context_placeholders = _in_clause(context_aliases)
 
-        cursor.execute(f"""
-            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type
-            FROM messages
-            JOIN chats ON messages.chat_jid = chats.jid
-            WHERE messages.chat_jid IN ({context_placeholders}) AND messages.timestamp < ?
-            ORDER BY messages.timestamp DESC
-            LIMIT ?
-        """, (*context_aliases, msg_data[0], before))
-        
-        before_messages = []
-        for msg in cursor.fetchall():
-            before_messages.append(Message(
-                timestamp=datetime.fromisoformat(msg[0]),
-                sender=msg[1],
-                chat_name=chat_display_name(msg[5], msg[2]),
-                content=msg[3],
-                is_from_me=msg[4],
-                chat_jid=msg[5],
-                id=msg[6],
-                media_type=msg[7]
-            ))
-        
-        # Get messages after
-        cursor.execute(f"""
-            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type
-            FROM messages
-            JOIN chats ON messages.chat_jid = chats.jid
-            WHERE messages.chat_jid IN ({context_placeholders}) AND messages.timestamp > ?
-            ORDER BY messages.timestamp ASC
-            LIMIT ?
-        """, (*context_aliases, msg_data[0], after))
-        
-        after_messages = []
-        for msg in cursor.fetchall():
-            after_messages.append(Message(
-                timestamp=datetime.fromisoformat(msg[0]),
-                sender=msg[1],
-                chat_name=chat_display_name(msg[5], msg[2]),
-                content=msg[3],
-                is_from_me=msg[4],
-                chat_jid=msg[5],
-                id=msg[6],
-                media_type=msg[7]
-            ))
-        
-        return MessageContext(
-            message=target_message,
-            before=before_messages,
-            after=after_messages
-        )
-        
+        target = _message_from_row(row, include_quote_thumbnail)
+        if target.quoted_message and resolve_quote:
+            target.quoted_message["original"] = _quoted_original(cursor, target.quoted_message)
+
+        aliases = resolve_chat_identity(target.chat_jid).aliases
+        neighbors = f"{select} WHERE messages.chat_jid IN ({_in_clause(aliases)})"
+        before_messages = [
+            _message_from_row(message)
+            for message in cursor.execute(f"""
+                {neighbors} AND messages.timestamp < ?
+                ORDER BY messages.timestamp DESC LIMIT ?
+            """, (*aliases, row[0], before))
+        ]
+        after_messages = [
+            _message_from_row(message)
+            for message in cursor.execute(f"""
+                {neighbors} AND messages.timestamp > ?
+                ORDER BY messages.timestamp ASC LIMIT ?
+            """, (*aliases, row[0], after))
+        ]
+        return MessageContext(message=target, before=before_messages, after=after_messages)
+
     except sqlite3.Error as e:
         print(f"Database error: {e}")
         raise
@@ -932,20 +951,12 @@ def get_last_interaction(jid: str) -> str:
         identity = resolve_chat_identity(jid)
         sender_ids = identity.sender_ids
         cursor.execute(f"""
-            SELECT 
-                m.timestamp,
-                m.sender,
-                c.name,
-                m.content,
-                m.is_from_me,
-                c.jid,
-                m.id,
-                m.media_type
-            FROM messages m
-            JOIN chats c ON m.chat_jid = c.jid
-            WHERE m.sender IN ({_in_clause(sender_ids)})
-               OR c.jid IN ({_in_clause(identity.aliases)})
-            ORDER BY m.timestamp DESC
+            SELECT {_message_columns(cursor)}
+            FROM messages
+            JOIN chats ON messages.chat_jid = chats.jid
+            WHERE messages.sender IN ({_in_clause(sender_ids)})
+               OR chats.jid IN ({_in_clause(identity.aliases)})
+            ORDER BY messages.timestamp DESC
             LIMIT 1
         """, (*sender_ids, *identity.aliases))
         
@@ -954,17 +965,7 @@ def get_last_interaction(jid: str) -> str:
         if not msg_data:
             return None
             
-        message = Message(
-            timestamp=datetime.fromisoformat(msg_data[0]),
-            sender=msg_data[1],
-            chat_name=chat_display_name(msg_data[5], msg_data[2]),
-            content=msg_data[3],
-            is_from_me=msg_data[4],
-            chat_jid=msg_data[5],
-            id=msg_data[6],
-            media_type=msg_data[7]
-        )
-        
+        message = _message_from_row(msg_data)
         return format_message(message)
         
     except sqlite3.Error as e:

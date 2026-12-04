@@ -25,6 +25,7 @@ def main():
                'GOMAXPROCS': '2', 'GOFLAGS': '-p=2 -mod=readonly',
                'UV_CACHE_DIR': str(cache / 'uv'), 'UV_PROJECT_ENVIRONMENT': str(work / 'venv'),
                'UV_PYTHON_DOWNLOADS': 'never', 'PYTHONPYCACHEPREFIX': str(work / 'pycache'),
+               'WHATSAPP_TEST_QUOTED_STORE': str(work / 'quoted-fixture'),
                'WHATSAPP_STORE_DIR': str(work / 'store'),
                'WHATSAPP_MESSAGES_DB_PATH': str(work / 'store/messages.db'),
                'WHATSAPP_DB_PATH': str(work / 'store/whatsapp.db'),
