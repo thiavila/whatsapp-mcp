@@ -1,0 +1,22 @@
+name = "personal-mcp-fixture"
+main = "worker.mjs"
+compatibility_date = "2026-07-30"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "mcp-teste.avila.ventures", custom_domain = true }]
+
+[vars]
+PUBLIC_ORIGIN = "https://mcp-teste.avila.ventures"
+
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = "f8ef0d062dfe4506b541cdfd17661b96"
+
+[[durable_objects.bindings]]
+name = "CONNECTIONS"
+class_name = "ConnectionRegistry"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ConnectionRegistry"]
