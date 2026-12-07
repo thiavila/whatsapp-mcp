@@ -1710,7 +1710,7 @@ func main() {
 	}
 
 	// Initialize message store
-	messageStore, err := NewMessageStore(cfg.StoreDir)
+	messageStore, err := NewMessageStore(cfg.HistoryDir)
 	if err != nil {
 		logger.Errorf("Failed to initialize message store: %v", err)
 		return

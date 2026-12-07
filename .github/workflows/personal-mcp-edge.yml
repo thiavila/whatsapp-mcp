@@ -1,0 +1,73 @@
+name: Personal MCP edge release
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        description: Personal MCP to publish
+        required: true
+        type: choice
+        options:
+          - whatsapp
+          - telegram
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    environment: personal-mcp-${{ inputs.service }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ops/personal/oauth
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - name: Publish OAuth edge
+        env:
+          SERVICE: ${{ inputs.service }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          OWNER_KEY: ${{ secrets.PERSONAL_MCP_OWNER_KEY }}
+          APPROVAL_KEY: ${{ secrets.PERSONAL_MCP_APPROVAL_KEY }}
+          ORIGIN_TOKEN: ${{ secrets.PERSONAL_MCP_ORIGIN_TOKEN }}
+        run: |
+          set -euo pipefail
+          case "$SERVICE" in whatsapp|telegram) ;; *) exit 2 ;; esac
+          umask 077
+          secret_file=$(mktemp)
+          trap 'python3 -c "from pathlib import Path; import sys; Path(sys.argv[1]).unlink(missing_ok=True)" "$secret_file"' EXIT
+          node --input-type=module -e '
+            const { OWNER_KEY, APPROVAL_KEY, ORIGIN_TOKEN } = process.env
+            const keys = [OWNER_KEY, APPROVAL_KEY, ORIGIN_TOKEN]
+            if (!keys.every(key => /^[0-9a-f]{64}$/.test(key ?? "")) || new Set(keys).size !== 3) {
+              throw new Error("Set three distinct 256-bit keys")
+            }
+            process.stdout.write(JSON.stringify({ OWNER_KEY, APPROVAL_KEY, ORIGIN_TOKEN }))
+          ' > "$secret_file"
+          ./node_modules/.bin/wrangler deploy --config "$SERVICE.toml" --secrets-file "$secret_file"
+      - name: Check OAuth discovery and deny anonymous use
+        env:
+          SERVICE: ${{ inputs.service }}
+        run: |
+          set -euo pipefail
+          case "$SERVICE" in whatsapp|telegram) ;; *) exit 2 ;; esac
+          url="https://$SERVICE-mcp.avila.ventures"
+          for _ in {1..20}; do
+            if metadata=$(curl --fail --silent --max-time 15 "$url/.well-known/oauth-protected-resource/mcp") &&
+              printf '%s' "$metadata" | jq -e --arg resource "$url/mcp" '.resource == $resource' >/dev/null; then
+              status=$(curl --silent --max-time 15 --output /dev/null --write-out '%{http_code}' \
+                --header 'Content-Type: application/json' \
+                --data '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$url/mcp")
+              if [[ "$status" == 401 ]]; then exit 0; fi
+            fi
+            sleep 5
+          done
+          exit 1

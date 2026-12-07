@@ -10,7 +10,21 @@ const ownerKey = randomBytes(32).toString("hex");
 const approvalKey = randomBytes(32).toString("hex");
 const formType = "application/x-www-form-urlencoded";
 
-test("MCP OAuth grants are restricted and individually revocable", async () => {
+for (const privateOrigin of [false, true]) {
+test(`MCP OAuth grants are restricted and individually revocable (${privateOrigin ? "private origin" : "fixture"})`, async () => {
+  const originToken = randomBytes(32).toString("hex");
+  let originRequests = 0;
+  const mockOrigin = async (request) => {
+    originRequests++;
+    assert.equal(request.url, "http://127.0.0.1:18782/mcp");
+    assert.equal(request.headers.get("Authorization"), "Bearer " + originToken);
+    assert.equal(request.headers.get("Origin"), null);
+    const rpc = await request.json();
+    if (rpc.params?.name !== "read_fixture") {
+      return Response.json({ error: { code: -32601 } });
+    }
+    return Response.json({ result: { content: [{ text: "Synthetic message" }] } });
+  };
   const bundle = await build({
     entryPoints: ["worker.mjs"],
     bundle: true,
@@ -24,7 +38,11 @@ test("MCP OAuth grants are restricted and individually revocable", async () => {
     script: bundle.outputFiles[0].text,
     compatibilityDate: "2026-07-30",
     compatibilityFlags: ["nodejs_compat"],
-    bindings: { PUBLIC_ORIGIN: origin, OWNER_KEY: ownerKey, APPROVAL_KEY: approvalKey },
+    bindings: {
+      PUBLIC_ORIGIN: origin, OWNER_KEY: ownerKey, APPROVAL_KEY: approvalKey,
+      ...(privateOrigin && { ORIGIN_MODE: "private", ORIGIN_TOKEN: originToken, ORIGIN_PORT: "18782" }),
+    },
+    ...(privateOrigin && { serviceBindings: { ORIGIN: mockOrigin } }),
     kvNamespaces: ["OAUTH_KV"],
     durableObjects: { CONNECTIONS: "ConnectionRegistry" },
   });
@@ -107,6 +125,7 @@ test("MCP OAuth grants are restricted and individually revocable", async () => {
   try {
     const unauthorized = await rpc(null);
     assert.equal(unauthorized.status, 401);
+    assert.equal(originRequests, 0);
     assert.match(unauthorized.headers.get("WWW-Authenticate"), /resource_metadata=/);
     const metadata = await request("/.well-known/oauth-protected-resource/mcp");
     assert.equal((await metadata.json()).resource, resource);
@@ -121,8 +140,11 @@ test("MCP OAuth grants are restricted and individually revocable", async () => {
     const grant = grants.find((item) => item.clientId === first.client_id);
     assert.ok(grant);
     assert.equal((await request("/owner/grants/" + grant.id, { method: "DELETE", headers })).status, 204);
+    const beforeRevoked = originRequests;
     assert.equal((await rpc(first.access_token)).status, 401);
+    assert.equal(originRequests, beforeRevoked);
     assert.equal((await rpc(second.access_token)).status, 200);
+    if (privateOrigin) assert.equal(originRequests, beforeRevoked + 1);
     const refresh = await postForm("/token", {
       grant_type: "refresh_token", client_id: first.client_id, refresh_token: first.refresh_token, resource,
     });
@@ -132,3 +154,4 @@ test("MCP OAuth grants are restricted and individually revocable", async () => {
     await worker.dispose();
   }
 });
+}

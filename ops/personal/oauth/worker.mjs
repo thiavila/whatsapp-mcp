@@ -122,7 +122,36 @@ const admin = {
   },
 };
 
-const fixture = {
+async function forwardPrivate(request, env) {
+  if (!env.ORIGIN ||
+      !/^[a-f0-9]{64}$/.test(env.ORIGIN_TOKEN ?? "") ||
+      !["18782", "18765"].includes(env.ORIGIN_PORT)) {
+    return new Response("Private MCP service unavailable", { status: 503 });
+  }
+  const headers = new Headers();
+  for (const name of ["accept", "content-type", "mcp-protocol-version"]) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  // Avoid forwarding either the OAuth token or client-supplied origin credentials.
+  headers.set("Authorization", `Bearer ${env.ORIGIN_TOKEN}`);
+  const response = await env.ORIGIN.fetch(`http://127.0.0.1:${env.ORIGIN_PORT}/mcp`, {
+    method: "POST",
+    headers,
+    body: request.body,
+    redirect: "manual",
+  });
+  if (response.status >= 300 && response.status < 400) {
+    return new Response("Unexpected upstream redirect", { status: 502 });
+  }
+  const resultHeaders = new Headers();
+  const type = response.headers.get("Content-Type");
+  if (type) resultHeaders.set("Content-Type", type);
+  resultHeaders.set("Cache-Control", "no-store");
+  return new Response(response.body, { status: response.status, headers: resultHeaders });
+}
+
+const protectedMcp = {
   async fetch(request, env, ctx) {
     if (ctx.auth?.userId !== owner || !ctx.auth.scope.includes(scope) || !await registry(env).permits(ctx.props?.connectionId, ctx.auth.clientId)) {
       const metadata = `${env.PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp`;
@@ -133,6 +162,12 @@ const fixture = {
     }
     if (new URL(request.url).pathname !== "/mcp" || request.method !== "POST") {
       return new Response("Not found", { status: 404 });
+    }
+    if (env.ORIGIN_MODE === "private") {
+      return forwardPrivate(request, env);
+    }
+    if (env.ORIGIN_MODE && env.ORIGIN_MODE !== "fixture") {
+      return new Response("MCP service unavailable", { status: 503 });
     }
     const rpc = await request.json();
     const respond = (result) => Response.json({ jsonrpc: "2.0", id: rpc.id, result });
@@ -170,7 +205,7 @@ export default {
     }
     const provider = new OAuthProvider({
       apiRoute: "/mcp",
-      apiHandler: fixture,
+      apiHandler: protectedMcp,
       defaultHandler: admin,
       authorizeEndpoint: "/authorize",
       tokenEndpoint: "/token",

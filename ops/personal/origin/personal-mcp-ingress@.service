@@ -1,0 +1,26 @@
+[Unit]
+Description=Private HTTP ingress for personal MCP %i
+After=personal-mcp-%i.service
+Requires=personal-mcp-%i.service
+
+[Service]
+DynamicUser=yes
+SupplementaryGroups=personal-mcp-%i-reader
+WorkingDirectory=/opt/personal-mcp/current/origin
+EnvironmentFile=/etc/personal-mcp/origin-%i.env
+LoadCredential=origin-token:/etc/personal-mcp/origin-%i.token
+Environment=PERSONAL_MCP_ORIGIN_TOKEN_FILE=%d/origin-token
+Environment=PERSONAL_MCP_SOCKET=%t/personal-mcp-%i/mcp.sock
+ExecStart=/opt/personal-mcp/current/origin/.venv/bin/python -B -m uvicorn app:app --host 127.0.0.1 --no-access-log
+IPAddressDeny=any
+IPAddressAllow=localhost
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+InaccessiblePaths=-/var/lib/personal-mcp-whatsapp -/var/lib/personal-mcp-whatsapp-history -/var/lib/personal-mcp-telegram
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

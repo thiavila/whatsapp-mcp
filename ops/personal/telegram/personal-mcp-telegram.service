@@ -1,0 +1,28 @@
+[Unit]
+Description=Personal Telegram MCP (read-only)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=personal-mcp-telegram
+Group=personal-mcp-telegram-reader
+RuntimeDirectory=personal-mcp-telegram
+RuntimeDirectoryMode=0750
+StateDirectory=personal-mcp-telegram
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/personal-mcp-telegram
+UMask=0077
+EnvironmentFile=/var/lib/personal-mcp-telegram/telegram.env
+EnvironmentFile=/etc/personal-mcp/telegram-allowed-chats.env
+Environment=TELEGRAM_EXPOSED_TOOLS=read-only
+Environment=PERSONAL_MCP_SOCKET=%t/personal-mcp-telegram/mcp.sock
+ExecStart=/opt/personal-mcp/current/telegram/.venv/bin/python -B /opt/personal-mcp/current/telegram/telegram_entrypoint.py
+Restart=on-failure
+RestartSec=15s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
