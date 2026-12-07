@@ -331,7 +331,9 @@ Set `WHATSAPP_MCP_TOOL_PROFILE=read-only` to expose only `list_chats`, `get_chat
 catalog unless configured otherwise. Keep the HTTP listener on loopback behind
 an authenticated gateway. The personal service templates use a restricted
 Unix socket and a separate reader account with group read access to history.
-Keep the session directory private to the bridge account. The reader does not
+Provision the accounts and directories from the personal sysusers and tmpfiles
+configurations before installing the units. Keep the session directory private
+to the bridge account. The reader does not
 use contact aliases from the session database. This profile grants read access
 to the configured message store, so apply any per-chat policy separately.
 

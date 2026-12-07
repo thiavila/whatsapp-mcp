@@ -394,7 +394,7 @@ def _contacts_matching(query: str) -> List[ChatIdentity]:
 
 def get_sender_name(sender_jid: str) -> str:
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_to_messages()
         cursor = conn.cursor()
         
         identity = resolve_chat_identity(sender_jid)

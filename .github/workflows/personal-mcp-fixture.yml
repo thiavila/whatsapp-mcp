@@ -61,7 +61,7 @@ jobs:
             }
             process.stdout.write(JSON.stringify({ OWNER_KEY, APPROVAL_KEY }))
           ' > "$secret_file"
-          npx --yes wrangler@4.125.0 deploy --secrets-file "$secret_file"
+          ./node_modules/.bin/wrangler deploy --secrets-file "$secret_file"
       - name: Verify protection and discovery
         run: |
           curl --fail --silent --show-error --retry 5 --retry-all-errors \
