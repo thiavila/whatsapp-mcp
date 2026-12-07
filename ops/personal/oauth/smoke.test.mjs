@@ -40,7 +40,7 @@ test(`MCP OAuth grants are restricted and individually revocable (${privateOrigi
     compatibilityFlags: ["nodejs_compat"],
     bindings: {
       PUBLIC_ORIGIN: origin, OWNER_KEY: ownerKey, APPROVAL_KEY: approvalKey,
-      ...(privateOrigin && { ORIGIN_MODE: "private", ORIGIN_TOKEN: originToken, ORIGIN_PORT: "18782" }),
+      ...(privateOrigin && { ORIGIN_MODE: "private", PERSONAL_SERVICE: "WhatsApp", ORIGIN_TOKEN: originToken, ORIGIN_PORT: "18782" }),
     },
     ...(privateOrigin && { serviceBindings: { ORIGIN: mockOrigin } }),
     kvNamespaces: ["OAUTH_KV"],
@@ -95,7 +95,9 @@ test(`MCP OAuth grants are restricted and individually revocable (${privateOrigi
     const consent = await request("/authorize?" + authorizeQuery);
     assert.equal(consent.status, 200, await consent.clone().text());
     const cookie = consent.headers.get("Set-Cookie").split(";")[0];
-    const handle = (await consent.text()).match(/name="handle" value="([^"]+)"/)[1];
+    const consentPage = await consent.text();
+    assert.match(consentPage, privateOrigin ? /Authorize read-only access to WhatsApp/ : /Authorize synthetic data/);
+    const handle = consentPage.match(/name="handle" value="([^"]+)"/)[1];
     const consentHeaders = { Origin: origin, Cookie: cookie };
     if (testDenials) {
       assert.equal((await postForm("/authorize", { handle, key: "0".repeat(64) }, consentHeaders)).status, 403);

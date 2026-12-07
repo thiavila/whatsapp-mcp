@@ -20,7 +20,15 @@ git init -q "$work/telegram"
 git -C "$work/telegram" fetch --depth 1 https://github.com/chigwell/telegram-mcp.git "$telegram_sha"
 test "$(git -C "$work/telegram" rev-parse FETCH_HEAD)" = "$telegram_sha"
 git -C "$work/telegram" archive "$telegram_sha" | tar -x -C "$payload/telegram"
-cp ops/personal/telegram/telegram_entrypoint.py "$payload/telegram/"
+cp ops/personal/telegram/{telegram_entrypoint.py,build-constraints.txt} "$payload/telegram/"
+cp ops/personal/telegram/{telegram_entrypoint.py,test_entrypoint.py} "$work/"
+(
+    cd "$payload/telegram"
+    uv sync --frozen --no-dev --no-install-project
+    uv pip install --python .venv/bin/python --no-deps --build-constraints build-constraints.txt .
+)
+"$payload/telegram/.venv/bin/python" -B "$work/test_entrypoint.py"
+rm -rf "$payload/telegram/.venv" "$payload/telegram/build" "$payload/telegram/telegram_mcp.egg-info"
 cp ops/personal/origin/app.py "$payload/origin/"
 cp ops/personal/personal-mcp-whatsapp.service ops/personal/personal-mcp-whatsapp-bridge.service "$payload/units/"
 cp ops/personal/telegram/personal-mcp-telegram.service ops/personal/origin/personal-mcp-ingress@.service "$payload/units/"

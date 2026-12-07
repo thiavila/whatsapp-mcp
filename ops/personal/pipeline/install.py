@@ -1,6 +1,7 @@
 """Install a personal MCP release downloaded from the official workflow.
 
-Pass the workflow's commit and the SHA256 from the GitHub artifact. Installation
+Verify the installer and bundle attestations against the release workflow. Pass
+the verified source commit and the SHA256 of the verified bundle. Installation
 stages files and systemd units without starting services or pairing an account.
 """
 
@@ -77,12 +78,16 @@ def install(args):
     if (destination / "commit").read_text().strip() != args.commit:
         raise ValueError("Installed commit marker mismatch")
     if not current.exists():
-        for project, extra in [
-            (destination / "whatsapp/whatsapp-mcp-server", ("--group", "bootstrap")),
-            (destination / "telegram", ()),
-        ]:
-            run(str(destination / "bin/uv"), "sync", "--python", "/usr/bin/python3",
-                "--frozen", "--no-dev", "--no-editable", *extra, cwd=project)
+        uv = str(destination / "bin/uv")
+        python = "/usr/bin/python3"
+        whatsapp = destination / "whatsapp/whatsapp-mcp-server"
+        telegram = destination / "telegram"
+        run(uv, "sync", "--python", python, "--frozen", "--no-dev", "--no-editable",
+            "--group", "bootstrap", cwd=whatsapp)
+        run(uv, "sync", "--python", python, "--frozen", "--no-dev", "--no-install-project",
+            cwd=telegram)
+        run(uv, "pip", "install", "--python", ".venv/bin/python", "--no-deps",
+            "--build-constraints", "build-constraints.txt", ".", cwd=telegram)
         origin_venv = destination / "origin/.venv"
         if not origin_venv.is_symlink():
             origin_venv.symlink_to("../whatsapp/whatsapp-mcp-server/.venv")
@@ -97,8 +102,17 @@ def stage_units(destination):
         publish_file(destination / directory / name, Path("/etc") / directory / name)
     run("systemd-sysusers", *(name for directory, name in CONFIGS if directory == "sysusers.d"))
     run("systemd-tmpfiles", "--create", *(name for directory, name in CONFIGS if directory == "tmpfiles.d"))
-    unit_sources = [destination / "units" / name for name in UNITS]
-    run("systemd-analyze", "verify", "--man=no", "--generators=no", *map(str, unit_sources))
+    sources = destination / "units"
+    with tempfile.TemporaryDirectory(prefix="personal-mcp-systemd-") as directory:
+        instances = Path(directory)
+        for service in ("whatsapp", "telegram"):
+            (instances / f"personal-mcp-ingress@{service}.service").symlink_to(
+                sources / "personal-mcp-ingress@.service"
+            )
+        for name in UNITS[:-1]:
+            (instances / name).symlink_to(sources / name)
+        run("systemd-analyze", "verify", "--man=no", "--generators=no",
+            *map(str, sorted(instances.iterdir())))
     for name in UNITS:
         publish_file(destination / "units" / name, Path("/etc/systemd/system") / name)
     run("systemctl", "daemon-reload")

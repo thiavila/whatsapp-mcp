@@ -4,12 +4,17 @@ import OAuthProvider, { AuthorizationError, OAuthError } from "@cloudflare/worke
 
 const scope = "messages:read";
 const owner = "personal-owner";
-const grantLifetime = 86400;
+const fixtureGrantLifetime = 86400;
+const personalGrantLifetime = 60 * 60 * 24 * 90;
+const personalServices = new Map([
+  ["WhatsApp", "18782"],
+  ["Telegram", "18765"],
+]);
 const registry = (env) => env.CONNECTIONS.getByName(owner);
 
 export class ConnectionRegistry extends DurableObject {
-  async allow(id, clientId) {
-    await this.ctx.storage.put(id, { clientId, expiresAt: Date.now() + grantLifetime * 1000 });
+  async allow(id, clientId, lifetime) {
+    await this.ctx.storage.put(id, { clientId, expiresAt: Date.now() + lifetime * 1000 });
   }
 
   async permits(id, clientId) {
@@ -51,6 +56,10 @@ const admin = {
     const path = new URL(request.url).pathname;
     const method = request.method;
     const oauth = env.OAUTH_PROVIDER;
+    const privateOrigin = env.ORIGIN_MODE === "private";
+    if (privateOrigin && !personalServices.has(env.PERSONAL_SERVICE)) {
+      return new Response("Private MCP service unavailable", { status: 503 });
+    }
     if (path === "/authorize" && method === "GET") {
       const incoming = await oauth.parseAuthRequest(request);
       if (incoming.codeChallengeMethod !== "S256" || !incoming.codeChallenge ||
@@ -62,8 +71,10 @@ const admin = {
       consent.headers.set("Content-Type", "text/html; charset=utf-8");
       consent.headers.set("Cache-Control", "no-store");
       consent.headers.set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'");
-      return new Response(`<!doctype html><meta charset="utf-8"><title>Personal MCP test</title>
-        <h1>Authorize synthetic data</h1>
+      const service = privateOrigin ? env.PERSONAL_SERVICE : "Personal MCP test";
+      const heading = privateOrigin ? `Authorize read-only access to ${service}` : "Authorize synthetic data";
+      return new Response(`<!doctype html><meta charset="utf-8"><title>${escape(service)}</title>
+        <h1>${escape(heading)}</h1>
         <p>Client: ${escape(client.clientId)}</p>
         <p>Callback: ${escape(client.redirectUri)}</p>
         <form method="post" action="/authorize">
@@ -87,12 +98,13 @@ const admin = {
       const { redirectTo } = await oauth.completeAuthorization({
         request: approved.request,
         userId: owner,
-        metadata: { fixture: true },
+        metadata: privateOrigin ? { service: env.PERSONAL_SERVICE } : { fixture: true },
         scope: [scope],
         props: { connectionId },
         revokeExistingGrants: false,
       });
-      await registry(env).allow(connectionId, approved.request.clientId);
+      const lifetime = privateOrigin ? personalGrantLifetime : fixtureGrantLifetime;
+      await registry(env).allow(connectionId, approved.request.clientId, lifetime);
       approved.headers.set("Location", redirectTo);
       approved.headers.set("Cache-Control", "no-store");
       return new Response(null, { status: 303, headers: approved.headers });
@@ -125,7 +137,7 @@ const admin = {
 async function forwardPrivate(request, env) {
   if (!env.ORIGIN ||
       !/^[a-f0-9]{64}$/.test(env.ORIGIN_TOKEN ?? "") ||
-      !["18782", "18765"].includes(env.ORIGIN_PORT)) {
+      personalServices.get(env.PERSONAL_SERVICE) !== env.ORIGIN_PORT) {
     return new Response("Private MCP service unavailable", { status: 503 });
   }
   const headers = new Headers();
@@ -141,8 +153,8 @@ async function forwardPrivate(request, env) {
     body: request.body,
     redirect: "manual",
   });
-  if (response.status >= 300 && response.status < 400) {
-    return new Response("Unexpected upstream redirect", { status: 502 });
+  if (response.status === 401 || (response.status >= 300 && response.status < 400)) {
+    return new Response("Private MCP service unavailable", { status: 502 });
   }
   const resultHeaders = new Headers();
   const type = response.headers.get("Content-Type");
@@ -211,7 +223,7 @@ export default {
       tokenEndpoint: "/token",
       clientRegistrationEndpoint: "/register",
       accessTokenTTL: 300,
-      refreshTokenTTL: grantLifetime,
+      refreshTokenTTL: env.ORIGIN_MODE === "private" ? personalGrantLifetime : fixtureGrantLifetime,
       tokenExchangeCallback: async (exchange) => {
         if (exchange.userId !== owner ||
             !await registry(env).permits(exchange.props?.connectionId, exchange.clientId)) {

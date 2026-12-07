@@ -45,6 +45,7 @@ def main():
         python = str(work / 'venv/bin/python')
         run([python, '-m', 'compileall', '-q', *[str(p) for p in server.glob('*.py')]])
         run([python, '-m', 'unittest', 'discover', '-s', str(server / 'tests')], server)
+        run([python, '-m', 'unittest', 'test_app'], ROOT / 'ops/personal/origin')
         # Deployment control is stdlib-only; synthetic transition tests.
         if (ROOT / 'tests/maintenance').exists():
             run([python, '-m', 'unittest', 'discover', '-s', 'tests/maintenance'])

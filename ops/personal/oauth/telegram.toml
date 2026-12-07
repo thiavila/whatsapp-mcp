@@ -7,6 +7,7 @@ preview_urls = false
 routes = [{ pattern = "telegram-mcp.avila.ventures", custom_domain = true }]
 
 [vars]
+PERSONAL_SERVICE = "Telegram"
 PUBLIC_ORIGIN = "https://telegram-mcp.avila.ventures"
 ORIGIN_MODE = "private"
 ORIGIN_PORT = "18765"
