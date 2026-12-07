@@ -2,6 +2,7 @@ import sqlite3
 import re
 from datetime import datetime
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional, List, Tuple, Dict, Any
 import os.path
 import requests
@@ -43,6 +44,39 @@ def load_bridge_settings(env: Optional[Dict[str, str]] = None) -> Dict[str, str]
 
 _SETTINGS = load_bridge_settings()
 MESSAGES_DB_PATH = _SETTINGS["messages_db_path"]
+READ_ONLY_HISTORY = os.getenv("WHATSAPP_MCP_TOOL_PROFILE", "full") == "read-only"
+ALLOWED_HISTORY_CHATS = tuple(dict.fromkeys(
+    jid.strip() for jid in os.getenv("WHATSAPP_ALLOWED_CHAT_JIDS", "").split(",") if jid.strip()
+))
+
+
+def _connect_to_messages():
+    if not READ_ONLY_HISTORY:
+        return sqlite3.connect(MESSAGES_DB_PATH)
+
+    conn = sqlite3.connect(Path(MESSAGES_DB_PATH).resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        # Existing queries, including adjacent-message context, see only the
+        # permitted rows through these connection-local views.
+        conn.execute("CREATE TEMP TABLE allowed_history_chats (jid TEXT PRIMARY KEY)")
+        conn.executemany(
+            "INSERT INTO allowed_history_chats(jid) VALUES (?)",
+            ((jid,) for jid in ALLOWED_HISTORY_CHATS),
+        )
+        conn.execute("""
+            CREATE TEMP VIEW chats AS SELECT * FROM main.chats
+            WHERE jid IN (SELECT jid FROM temp.allowed_history_chats)
+        """)
+        conn.execute("""
+            CREATE TEMP VIEW messages AS SELECT * FROM main.messages
+            WHERE chat_jid IN (SELECT jid FROM temp.allowed_history_chats)
+        """)
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
 WHATSAPP_DB_PATH = _SETTINGS["whatsapp_db_path"]
 WHATSAPP_API_BASE_URL = _SETTINGS["api_base_url"]
 
@@ -385,7 +419,7 @@ def _contacts_matching(query: str) -> List[ChatIdentity]:
 
 def get_sender_name(sender_jid: str) -> str:
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_to_messages()
         cursor = conn.cursor()
         
         identity = resolve_chat_identity(sender_jid)
@@ -477,7 +511,7 @@ def list_messages(
 ) -> List[Message]:
     """Get messages matching the specified criteria with optional context."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_to_messages()
         cursor = conn.cursor()
         
         # Build base query
@@ -580,7 +614,7 @@ def get_message_context(
 ) -> MessageContext:
     """Get context around a specific message."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_to_messages()
         cursor = conn.cursor()
         
         # Get the target message first
@@ -687,7 +721,7 @@ def list_chats(
 ) -> List[Chat]:
     """Get chats matching the specified criteria."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_to_messages()
         cursor = conn.cursor()
         
         # Build base query. Sem o JOIN, as colunas da última mensagem saem NULL:
@@ -978,7 +1012,7 @@ def get_last_interaction(jid: str) -> str:
 def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]:
     """Get chat metadata by JID."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_to_messages()
         cursor = conn.cursor()
         
         query = """

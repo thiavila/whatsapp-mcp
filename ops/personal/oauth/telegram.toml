@@ -1,0 +1,29 @@
+name = "personal-mcp-telegram"
+main = "worker.mjs"
+compatibility_date = "2026-07-30"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "telegram-mcp.avila.ventures", custom_domain = true }]
+
+[vars]
+PERSONAL_SERVICE = "Telegram"
+PUBLIC_ORIGIN = "https://telegram-mcp.avila.ventures"
+ORIGIN_MODE = "private"
+ORIGIN_PORT = "18765"
+
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = "bed635b505b2463bb433b1f990f5e64b"
+
+[[durable_objects.bindings]]
+name = "CONNECTIONS"
+class_name = "ConnectionRegistry"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ConnectionRegistry"]
+
+[[vpc_services]]
+binding = "ORIGIN"
+service_id = "01a25139-7fd7-7a50-926d-15d0342ec0f8"

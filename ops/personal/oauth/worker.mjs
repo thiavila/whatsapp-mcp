@@ -4,12 +4,17 @@ import OAuthProvider, { AuthorizationError, OAuthError } from "@cloudflare/worke
 
 const scope = "messages:read";
 const owner = "personal-owner";
-const grantLifetime = 86400;
+const fixtureGrantLifetime = 86400;
+const personalGrantLifetime = 60 * 60 * 24 * 90;
+const personalServices = new Map([
+  ["WhatsApp", "18782"],
+  ["Telegram", "18765"],
+]);
 const registry = (env) => env.CONNECTIONS.getByName(owner);
 
 export class ConnectionRegistry extends DurableObject {
-  async allow(id, clientId) {
-    await this.ctx.storage.put(id, { clientId, expiresAt: Date.now() + grantLifetime * 1000 });
+  async allow(id, clientId, lifetime) {
+    await this.ctx.storage.put(id, { clientId, expiresAt: Date.now() + lifetime * 1000 });
   }
 
   async permits(id, clientId) {
@@ -51,6 +56,10 @@ const admin = {
     const path = new URL(request.url).pathname;
     const method = request.method;
     const oauth = env.OAUTH_PROVIDER;
+    const privateOrigin = env.ORIGIN_MODE === "private";
+    if (privateOrigin && !personalServices.has(env.PERSONAL_SERVICE)) {
+      return new Response("Private MCP service unavailable", { status: 503 });
+    }
     if (path === "/authorize" && method === "GET") {
       const incoming = await oauth.parseAuthRequest(request);
       if (incoming.codeChallengeMethod !== "S256" || !incoming.codeChallenge ||
@@ -62,8 +71,10 @@ const admin = {
       consent.headers.set("Content-Type", "text/html; charset=utf-8");
       consent.headers.set("Cache-Control", "no-store");
       consent.headers.set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'");
-      return new Response(`<!doctype html><meta charset="utf-8"><title>Personal MCP test</title>
-        <h1>Authorize synthetic data</h1>
+      const service = privateOrigin ? env.PERSONAL_SERVICE : "Personal MCP test";
+      const heading = privateOrigin ? `Authorize read-only access to ${service}` : "Authorize synthetic data";
+      return new Response(`<!doctype html><meta charset="utf-8"><title>${escape(service)}</title>
+        <h1>${escape(heading)}</h1>
         <p>Client: ${escape(client.clientId)}</p>
         <p>Callback: ${escape(client.redirectUri)}</p>
         <form method="post" action="/authorize">
@@ -87,12 +98,13 @@ const admin = {
       const { redirectTo } = await oauth.completeAuthorization({
         request: approved.request,
         userId: owner,
-        metadata: { fixture: true },
+        metadata: privateOrigin ? { service: env.PERSONAL_SERVICE } : { fixture: true },
         scope: [scope],
         props: { connectionId },
         revokeExistingGrants: false,
       });
-      await registry(env).allow(connectionId, approved.request.clientId);
+      const lifetime = privateOrigin ? personalGrantLifetime : fixtureGrantLifetime;
+      await registry(env).allow(connectionId, approved.request.clientId, lifetime);
       approved.headers.set("Location", redirectTo);
       approved.headers.set("Cache-Control", "no-store");
       return new Response(null, { status: 303, headers: approved.headers });
@@ -122,7 +134,36 @@ const admin = {
   },
 };
 
-const fixture = {
+async function forwardPrivate(request, env) {
+  if (!env.ORIGIN ||
+      !/^[a-f0-9]{64}$/.test(env.ORIGIN_TOKEN ?? "") ||
+      personalServices.get(env.PERSONAL_SERVICE) !== env.ORIGIN_PORT) {
+    return new Response("Private MCP service unavailable", { status: 503 });
+  }
+  const headers = new Headers();
+  for (const name of ["accept", "content-type", "mcp-protocol-version"]) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  // Avoid forwarding either the OAuth token or client-supplied origin credentials.
+  headers.set("Authorization", `Bearer ${env.ORIGIN_TOKEN}`);
+  const response = await env.ORIGIN.fetch(`http://127.0.0.1:${env.ORIGIN_PORT}/mcp`, {
+    method: "POST",
+    headers,
+    body: request.body,
+    redirect: "manual",
+  });
+  if (response.status === 401 || (response.status >= 300 && response.status < 400)) {
+    return new Response("Private MCP service unavailable", { status: 502 });
+  }
+  const resultHeaders = new Headers();
+  const type = response.headers.get("Content-Type");
+  if (type) resultHeaders.set("Content-Type", type);
+  resultHeaders.set("Cache-Control", "no-store");
+  return new Response(response.body, { status: response.status, headers: resultHeaders });
+}
+
+const protectedMcp = {
   async fetch(request, env, ctx) {
     if (ctx.auth?.userId !== owner || !ctx.auth.scope.includes(scope) || !await registry(env).permits(ctx.props?.connectionId, ctx.auth.clientId)) {
       const metadata = `${env.PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp`;
@@ -133,6 +174,12 @@ const fixture = {
     }
     if (new URL(request.url).pathname !== "/mcp" || request.method !== "POST") {
       return new Response("Not found", { status: 404 });
+    }
+    if (env.ORIGIN_MODE === "private") {
+      return forwardPrivate(request, env);
+    }
+    if (env.ORIGIN_MODE && env.ORIGIN_MODE !== "fixture") {
+      return new Response("MCP service unavailable", { status: 503 });
     }
     const rpc = await request.json();
     const respond = (result) => Response.json({ jsonrpc: "2.0", id: rpc.id, result });
@@ -170,13 +217,13 @@ export default {
     }
     const provider = new OAuthProvider({
       apiRoute: "/mcp",
-      apiHandler: fixture,
+      apiHandler: protectedMcp,
       defaultHandler: admin,
       authorizeEndpoint: "/authorize",
       tokenEndpoint: "/token",
       clientRegistrationEndpoint: "/register",
       accessTokenTTL: 300,
-      refreshTokenTTL: grantLifetime,
+      refreshTokenTTL: env.ORIGIN_MODE === "private" ? personalGrantLifetime : fixtureGrantLifetime,
       tokenExchangeCallback: async (exchange) => {
         if (exchange.userId !== owner ||
             !await registry(env).permits(exchange.props?.connectionId, exchange.clientId)) {

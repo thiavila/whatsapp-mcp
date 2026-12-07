@@ -120,6 +120,7 @@ over environment variables.
 |---|---|---|---|
 | REST port (always bound to `127.0.0.1`) | `-port` | `WHATSAPP_BRIDGE_PORT` | `8080` |
 | Data directory (`whatsapp.db`, `messages.db`, media cache) | `-store-dir` | `WHATSAPP_STORE_DIR` | `store` (relative to the working directory) |
+| Optional separate history and media directory | — | `WHATSAPP_BRIDGE_HISTORY_DIR` | the configured store directory |
 | Instance name (logs, `/api/health`, linked-device name on new pairings) | `-instance` | `WHATSAPP_BRIDGE_INSTANCE` | `default` |
 | REST token | — (never a flag, so it stays out of `ps`) | `WHATSAPP_BRIDGE_TOKEN` or `WHATSAPP_BRIDGE_TOKEN_FILE` | unset |
 | Auth mode | — | `WHATSAPP_BRIDGE_AUTH_MODE` = `warn` or `enforce` | `enforce` when a token is set |
@@ -322,6 +323,21 @@ If compilation reports that `go-sqlite3 requires cgo`, verify that the MSYS2 `uc
 Back up the store directory if local history matters to you. Deleting it removes the local session and message database and requires pairing again.
 
 Both databases run in SQLite's WAL mode, so the MCP server's reads never hold up the bridge's writes. Recent writes may live in the `-wal` file next to each database until the next checkpoint: copy the `.db`, `-wal` and `-shm` files together with the bridge stopped, or use SQLite's backup API (`sqlite3 messages.db ".backup copy.db"`) while it runs.
+
+### Read-only tool profile
+
+Set `WHATSAPP_MCP_TOOL_PROFILE=read-only` to expose only `list_chats`, `get_chat`,
+`list_messages`, and `get_message_context`. Existing clients keep the full
+catalog unless configured otherwise. Keep the HTTP listener on loopback behind
+an authenticated gateway. The personal service templates use a restricted
+Unix socket and a separate reader account with group read access to history.
+Provision the accounts and directories from the personal sysusers and tmpfiles
+configurations before installing the units. Keep the session directory private
+to the bridge account. The reader does not
+use contact aliases from the session database. Set
+`WHATSAPP_ALLOWED_CHAT_JIDS` to a comma-separated list of exact stored chat IDs.
+An unset or empty list returns no chats. Access through a public connector
+still requires OAuth and enforcement of that connector's permissions.
 
 ## Security warning
 

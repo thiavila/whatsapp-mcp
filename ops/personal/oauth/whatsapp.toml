@@ -1,0 +1,29 @@
+name = "personal-mcp-whatsapp"
+main = "worker.mjs"
+compatibility_date = "2026-07-30"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "whatsapp-mcp.avila.ventures", custom_domain = true }]
+
+[vars]
+PERSONAL_SERVICE = "WhatsApp"
+PUBLIC_ORIGIN = "https://whatsapp-mcp.avila.ventures"
+ORIGIN_MODE = "private"
+ORIGIN_PORT = "18782"
+
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = "c34b215199a3491f9c4677f1811c3a4d"
+
+[[durable_objects.bindings]]
+name = "CONNECTIONS"
+class_name = "ConnectionRegistry"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ConnectionRegistry"]
+
+[[vpc_services]]
+binding = "ORIGIN"
+service_id = "01a25139-790a-7062-a15b-0ef38d1989d3"
