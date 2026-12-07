@@ -27,6 +27,8 @@ class ReleaseTransitionTests(unittest.TestCase):
         self.units = patch.object(install, "stage_units").start()
         self.restart = patch.object(install, "restart").start()
         patch.object(install, "is_active", side_effect=lambda unit: "audit" not in unit).start()
+        patch.object(install, "has_unit", return_value=True).start()
+        self.health = patch.object(install, "health_check").start()
         self.addCleanup(patch.stopall)
         install.set_link("current", self.old)
         install.set_link("previous", self.prior)
@@ -62,10 +64,28 @@ class ReleaseTransitionTests(unittest.TestCase):
         self.assertFalse((self.base / ".transition.json").exists())
         self.assert_preserved()
 
-    def test_recovery_after_stop_between_switch_and_health(self):
+    def test_recovery_is_not_locked_by_a_degraded_external_session(self):
+        self.restart.side_effect = [RuntimeError("test failed new health"), None]
+        self.health.side_effect = RuntimeError("external account unavailable")
+        with self.assertRaisesRegex(RuntimeError, "test failed new health"):
+            install.switch_release(self.new)
+        self.assertEqual(install.get_link("current"), self.old)
+        self.assertEqual(install.get_link("previous"), self.prior)
+        self.assertFalse((self.base / ".transition.json").exists())
+        self.assert_preserved()
+
+    def test_successful_switch_survives_interruption_when_only_journal_cleanup_remains(self):
         install.persist_transition(self.old, self.new, set(install.CHAINS[0]))
         install.set_link("current", self.new)
         install.set_link("previous", self.old)
+        self.assertFalse(install.recover_transition())
+        self.assertEqual(install.get_link("current"), self.new)
+        self.assertEqual(install.get_link("previous"), self.old)
+        self.restart.assert_not_called()
+
+    def test_recovery_after_stop_between_switch_and_health(self):
+        install.persist_transition(self.old, self.new, set(install.CHAINS[0]))
+        install.set_link("current", self.new)
         install.recover_transition()
         self.assertEqual(install.get_link("current"), self.old)
         self.assertEqual(install.get_link("previous"), self.prior)

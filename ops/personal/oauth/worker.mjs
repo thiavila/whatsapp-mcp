@@ -16,6 +16,15 @@ const personalServices = new Map([
 const registry = (env) => env.CONNECTIONS.getByName(owner);
 
 export class ConnectionRegistry extends DurableObject {
+  async sampleAnonymousDenial(now) {
+    return this.ctx.storage.transaction(async (transaction) => {
+      const bucket = Math.floor(now / 60_000);
+      if (await transaction.get("anonymous-denial-bucket") === bucket) return false;
+      await transaction.put("anonymous-denial-bucket", bucket);
+      return true;
+    });
+  }
+
   async pinOwner(subject) {
     return this.ctx.storage.transaction(async (transaction) => {
       const recorded = await transaction.get("subject");
@@ -104,7 +113,8 @@ const admin = {
       const consent = await oauth.beginConsent(incoming);
       consent.headers.set("Content-Type", "text/html; charset=utf-8");
       consent.headers.set("Cache-Control", "no-store");
-      consent.headers.set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'");
+      const target = privateOrigin ? " https://accounts.google.com" : "";
+      consent.headers.set("Content-Security-Policy", `default-src 'none'; form-action 'self'${target}; frame-ancestors 'none'`);
       const service = privateOrigin ? env.PERSONAL_SERVICE : "Personal MCP test";
       const heading = privateOrigin ? `Authorize read-only access to ${service}` : "Authorize synthetic data";
       return new Response(`<!doctype html><meta charset="utf-8"><title>${escape(service)}</title>
@@ -308,7 +318,8 @@ export default {
     try {
       const response = await provider.fetch(request, env, ctx);
       if (env.ORIGIN_MODE === "private" && new URL(request.url).pathname === "/mcp" &&
-          response.status === 401 && !response.headers.has("X-MCP-Correlation-ID")) {
+          response.status === 401 && !response.headers.has("X-MCP-Correlation-ID") &&
+          await env.CONNECTIONS.getByName("anonymous-denials").sampleAnonymousDenial(Date.now())) {
         const correlation = await audit(env, { outcome: "denied", reason: "unauthorized" });
         return auditedResponse(response, correlation);
       }

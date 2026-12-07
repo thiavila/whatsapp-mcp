@@ -1,7 +1,6 @@
 [Unit]
 Description=Expire private personal MCP audit metadata
 After=personal-mcp-audit.service
-Requires=personal-mcp-audit.service
 
 [Service]
 Type=oneshot

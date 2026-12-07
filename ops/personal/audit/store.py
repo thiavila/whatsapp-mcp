@@ -12,6 +12,7 @@ import uuid
 
 DATABASE = Path("/var/lib/personal-mcp-audit/events.db")
 RETENTION = timedelta(days=90)
+MAX_DB_BYTES = 256 * 1024 * 1024
 SERVICES = frozenset({"whatsapp", "telegram"})
 OPERATIONS = frozenset({"authorize", "refresh", "initialize", "tools/list", "tools/call", "other"})
 TOOLS = frozenset({
@@ -60,6 +61,9 @@ def connect(path=DATABASE, *, read_only=False):
     connection.row_factory = sqlite3.Row
     if not read_only:
         connection.execute("PRAGMA secure_delete=ON")
+        page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+        connection.execute(f"PRAGMA max_page_count={MAX_DB_BYTES // page_size}")
+        connection.execute("PRAGMA journal_size_limit=8388608")
     return connection
 
 

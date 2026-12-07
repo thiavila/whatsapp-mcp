@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -225,7 +226,7 @@ def health_check(chain):
     raise RuntimeError(f"Release did not become healthy for {chain[0]}")
 
 
-def restart(previous, target, active, *, enable_audit=False):
+def restart(previous, target, active, *, enable_audit=False, check_health=True):
     # Activate one chain at a time. Stop the writer last, after its readers.
     for chain in CHAINS:
         stopped = [unit for unit in reversed(chain) if is_active(unit)]
@@ -243,7 +244,7 @@ def restart(previous, target, active, *, enable_audit=False):
             desired = list(chain)
         if desired:
             run("systemctl", "start", *desired)
-            if len(desired) == len(chain):
+            if check_health and len(desired) == len(chain):
                 health_check(chain)
 
 
@@ -276,12 +277,27 @@ def recover_transition():
 
     old, new = (resolve(state[key]) for key in ("current", "target"))
     previous = resolve(state["previous"]) if state["previous"] else None
+    if get_link("current") == new and get_link("previous") == old:
+        journal.unlink()
+        return False
+
     set_link("current", old)
     stage_units(old)
-    restart(new, old, set(state["active"]))
     set_link("previous", previous)
+    active = set(state["active"])
+    try:
+        restart(new, old, active, check_health=False)
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"Prior release restored, but a service failed to start: {error}", file=sys.stderr)
     journal.unlink()
     print("Restored the release selected before an interrupted transition")
+    for chain in CHAINS:
+        if all(unit in active and has_unit(old, unit) for unit in chain):
+            try:
+                health_check(chain)
+            except RuntimeError as error:
+                print(str(error), file=sys.stderr)
+    return True
 
 
 def switch_release(target, *, enable_audit=False):
@@ -343,7 +359,9 @@ def main():
     BASE.mkdir(mode=0o755, parents=True, exist_ok=True)
     with (BASE / ".release.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        recover_transition()
+        restored = recover_transition()
+        if restored and args.rollback:
+            return
         if args.rollback:
             target = get_link("previous")
             if target is None:

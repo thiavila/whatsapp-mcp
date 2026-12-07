@@ -1,10 +1,11 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from contextlib import closing
 import tempfile
 import unittest
 import uuid
 
-from store import expire, query, record, setup
+from store import MAX_DB_BYTES, connect, expire, query, record, setup
 
 
 class AuditStoreTests(unittest.TestCase):
@@ -53,6 +54,12 @@ class AuditStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             record(event | {"client": self.client_b}, self.database, now=self.now)
         self.assertEqual(self.search()[0]["client"], self.client_a)
+
+    def test_writer_caps_database_pages(self):
+        with closing(connect(self.database)) as connection:
+            pages = connection.execute("PRAGMA max_page_count").fetchone()[0]
+            size = connection.execute("PRAGMA page_size").fetchone()[0]
+        self.assertEqual(pages * size, MAX_DB_BYTES)
 
     def test_expiration_removes_only_events_older_than_90_days(self):
         old = self.event(self.client_a)
