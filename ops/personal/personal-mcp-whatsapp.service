@@ -1,0 +1,28 @@
+[Unit]
+Description=Personal WhatsApp MCP (read-only)
+Requires=personal-mcp-whatsapp-bridge.service
+After=personal-mcp-whatsapp-bridge.service
+
+[Service]
+User=personal-mcp-whatsapp
+Group=personal-mcp-whatsapp
+WorkingDirectory=/opt/personal-mcp/whatsapp/current/whatsapp-mcp-server
+RuntimeDirectory=personal-mcp-whatsapp
+RuntimeDirectoryMode=0750
+UMask=0077
+Environment=MCP_HOST=127.0.0.1
+Environment=WHATSAPP_MCP_TOOL_PROFILE=read-only
+Environment=WHATSAPP_STORE_DIR=/var/lib/personal-mcp-whatsapp
+Environment=WHATSAPP_API_BASE_URL=http://127.0.0.1:18080/api
+ExecStart=/opt/personal-mcp/whatsapp/current/whatsapp-mcp-server/.venv/bin/python -B -m uvicorn main:mcp.streamable_http_app --factory --uds %t/personal-mcp-whatsapp/mcp.sock
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

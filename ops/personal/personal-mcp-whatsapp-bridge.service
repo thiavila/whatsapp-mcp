@@ -1,0 +1,27 @@
+[Unit]
+Description=Personal WhatsApp bridge
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=personal-mcp-whatsapp
+Group=personal-mcp-whatsapp
+WorkingDirectory=/var/lib/personal-mcp-whatsapp
+StateDirectory=personal-mcp-whatsapp
+StateDirectoryMode=0700
+UMask=0077
+LoadCredential=bridge-token:/etc/personal-mcp/whatsapp-bridge.token
+Environment=WHATSAPP_BRIDGE_TOKEN_FILE=%d/bridge-token
+Environment=WHATSAPP_BRIDGE_AUTH_MODE=enforce
+Environment=WHATSAPP_EAGER_MEDIA_DOWNLOAD=false
+ExecStart=/opt/personal-mcp/whatsapp/current/whatsapp-bridge -store-dir /var/lib/personal-mcp-whatsapp -port 18080 -instance personal
+Restart=on-failure
+RestartSec=15s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+StandardOutput=null
+
+[Install]
+WantedBy=multi-user.target
