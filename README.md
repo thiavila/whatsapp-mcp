@@ -323,6 +323,14 @@ Back up the store directory if local history matters to you. Deleting it removes
 
 Both databases run in SQLite's WAL mode, so the MCP server's reads never hold up the bridge's writes. Recent writes may live in the `-wal` file next to each database until the next checkpoint: copy the `.db`, `-wal` and `-shm` files together with the bridge stopped, or use SQLite's backup API (`sqlite3 messages.db ".backup copy.db"`) while it runs.
 
+### Read-only tool profile
+
+Set `WHATSAPP_MCP_TOOL_PROFILE=read-only` to expose only `list_chats`, `get_chat`,
+`list_messages`, and `get_message_context`. Existing clients keep the full
+catalog unless configured otherwise. Keep the HTTP listener on loopback behind
+an authenticated gateway. This profile grants read access to the configured
+message store, so apply any per-chat access policy separately.
+
 ## Security warning
 
 This MCP server has powerful read and write capabilities. A connected agent may be able to:

@@ -67,6 +67,17 @@ from whatsapp import (
 MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1")
 MCP_PORT = int(os.getenv("MCP_PORT", "8782"))
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+MCP_TOOL_PROFILE = os.getenv("WHATSAPP_MCP_TOOL_PROFILE", "full")
+if MCP_TOOL_PROFILE not in {"full", "read-only"}:
+    raise ValueError("WHATSAPP_MCP_TOOL_PROFILE must be full or read-only")
+
+# Only local history queries are exposed by the restricted instance.
+LOCAL_HISTORY_TOOLS = frozenset({
+    "get_chat",
+    "get_message_context",
+    "list_chats",
+    "list_messages",
+})
 mcp = FastMCP(
     "whatsapp",
     host=MCP_HOST,
@@ -88,6 +99,9 @@ def tool(fn):
     texto serializado de sempre (desde o mcp 1.10 a saída é validada pelo tipo
     de retorno, e várias tools devolvem dataclasses anotadas como Dict).
     """
+    if MCP_TOOL_PROFILE == "read-only" and fn.__name__ not in LOCAL_HISTORY_TOOLS:
+        return fn
+
     @functools.wraps(fn)
     async def run_in_thread(*args, **kwargs):
         try:
