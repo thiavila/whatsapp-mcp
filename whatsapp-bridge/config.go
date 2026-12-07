@@ -42,9 +42,10 @@ const (
 // that must differ between bridge instances running side by side (one per
 // WhatsApp number).
 type BridgeConfig struct {
-	Port     int
-	StoreDir string
-	Instance string
+	Port       int
+	StoreDir   string
+	HistoryDir string
+	Instance   string
 
 	// Token is the shared secret required as "Authorization: Bearer <token>"
 	// on every REST call (except the health probe). It is only accepted from
@@ -79,7 +80,7 @@ type BridgeConfig struct {
 //
 //	WHATSAPP_BRIDGE_TOKEN or WHATSAPP_BRIDGE_TOKEN_FILE,
 //	WHATSAPP_BRIDGE_AUTH_MODE (warn|enforce), WHATSAPP_BRIDGE_REQUIRE_TOKEN,
-//	WHATSAPP_FULL_HISTORY_DAYS
+//	WHATSAPP_FULL_HISTORY_DAYS, WHATSAPP_BRIDGE_HISTORY_DIR
 func loadBridgeConfig(args []string, getenv func(string) string) (BridgeConfig, error) {
 	cfg := BridgeConfig{Port: defaultBridgePort, StoreDir: defaultStoreDir, Instance: defaultInstance}
 
@@ -136,6 +137,13 @@ func loadBridgeConfig(args []string, getenv func(string) string) (BridgeConfig, 
 
 	cfg.Logout = *logoutFlag
 	cfg.CheckStore = *checkStoreFlag
+	cfg.HistoryDir = strings.TrimSpace(getenv("WHATSAPP_BRIDGE_HISTORY_DIR"))
+	if cfg.HistoryDir == "" {
+		cfg.HistoryDir = cfg.StoreDir
+	}
+	if cfg.CheckStore && cfg.HistoryDir != cfg.StoreDir {
+		return cfg, errors.New("check-store requires session and history in the same marked copy")
+	}
 
 	// Validate in 64 bits before narrowing, so an oversized value cannot wrap.
 	var fullHistoryDays uint64

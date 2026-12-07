@@ -120,6 +120,7 @@ over environment variables.
 |---|---|---|---|
 | REST port (always bound to `127.0.0.1`) | `-port` | `WHATSAPP_BRIDGE_PORT` | `8080` |
 | Data directory (`whatsapp.db`, `messages.db`, media cache) | `-store-dir` | `WHATSAPP_STORE_DIR` | `store` (relative to the working directory) |
+| Optional separate history and media directory | — | `WHATSAPP_BRIDGE_HISTORY_DIR` | the configured store directory |
 | Instance name (logs, `/api/health`, linked-device name on new pairings) | `-instance` | `WHATSAPP_BRIDGE_INSTANCE` | `default` |
 | REST token | — (never a flag, so it stays out of `ps`) | `WHATSAPP_BRIDGE_TOKEN` or `WHATSAPP_BRIDGE_TOKEN_FILE` | unset |
 | Auth mode | — | `WHATSAPP_BRIDGE_AUTH_MODE` = `warn` or `enforce` | `enforce` when a token is set |
@@ -328,8 +329,11 @@ Both databases run in SQLite's WAL mode, so the MCP server's reads never hold up
 Set `WHATSAPP_MCP_TOOL_PROFILE=read-only` to expose only `list_chats`, `get_chat`,
 `list_messages`, and `get_message_context`. Existing clients keep the full
 catalog unless configured otherwise. Keep the HTTP listener on loopback behind
-an authenticated gateway. This profile grants read access to the configured
-message store, so apply any per-chat access policy separately.
+an authenticated gateway. The personal service templates use a restricted
+Unix socket and a separate reader account with group read access to history.
+Keep the session directory private to the bridge account. The reader does not
+use contact aliases from the session database. This profile grants read access
+to the configured message store, so apply any per-chat policy separately.
 
 ## Security warning
 

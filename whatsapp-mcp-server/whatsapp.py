@@ -2,6 +2,7 @@ import sqlite3
 import re
 from datetime import datetime
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional, List, Tuple, Dict, Any
 import os.path
 import requests
@@ -43,6 +44,14 @@ def load_bridge_settings(env: Optional[Dict[str, str]] = None) -> Dict[str, str]
 
 _SETTINGS = load_bridge_settings()
 MESSAGES_DB_PATH = _SETTINGS["messages_db_path"]
+READ_ONLY_HISTORY = os.getenv("WHATSAPP_MCP_TOOL_PROFILE", "full") == "read-only"
+
+
+def _connect_to_messages():
+    if READ_ONLY_HISTORY:
+        return sqlite3.connect(Path(MESSAGES_DB_PATH).resolve().as_uri() + "?mode=ro", uri=True)
+    return sqlite3.connect(MESSAGES_DB_PATH)
+
 WHATSAPP_DB_PATH = _SETTINGS["whatsapp_db_path"]
 WHATSAPP_API_BASE_URL = _SETTINGS["api_base_url"]
 
@@ -477,7 +486,7 @@ def list_messages(
 ) -> List[Message]:
     """Get messages matching the specified criteria with optional context."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_to_messages()
         cursor = conn.cursor()
         
         # Build base query
@@ -580,7 +589,7 @@ def get_message_context(
 ) -> MessageContext:
     """Get context around a specific message."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_to_messages()
         cursor = conn.cursor()
         
         # Get the target message first
@@ -687,7 +696,7 @@ def list_chats(
 ) -> List[Chat]:
     """Get chats matching the specified criteria."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_to_messages()
         cursor = conn.cursor()
         
         # Build base query. Sem o JOIN, as colunas da última mensagem saem NULL:
@@ -978,7 +987,7 @@ def get_last_interaction(jid: str) -> str:
 def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]:
     """Get chat metadata by JID."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = _connect_to_messages()
         cursor = conn.cursor()
         
         query = """

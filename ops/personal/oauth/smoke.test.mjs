@@ -7,6 +7,7 @@ import { Miniflare } from "miniflare";
 const origin = "https://personal.example.test";
 const resource = origin + "/mcp";
 const ownerKey = randomBytes(32).toString("hex");
+const approvalKey = randomBytes(32).toString("hex");
 const formType = "application/x-www-form-urlencoded";
 
 test("MCP OAuth grants are restricted and individually revocable", async () => {
@@ -23,7 +24,7 @@ test("MCP OAuth grants are restricted and individually revocable", async () => {
     script: bundle.outputFiles[0].text,
     compatibilityDate: "2026-07-30",
     compatibilityFlags: ["nodejs_compat"],
-    bindings: { PUBLIC_ORIGIN: origin, OWNER_KEY: ownerKey },
+    bindings: { PUBLIC_ORIGIN: origin, OWNER_KEY: ownerKey, APPROVAL_KEY: approvalKey },
     kvNamespaces: ["OAUTH_KV"],
     durableObjects: { CONNECTIONS: "ConnectionRegistry" },
   });
@@ -80,12 +81,12 @@ test("MCP OAuth grants are restricted and individually revocable", async () => {
     const consentHeaders = { Origin: origin, Cookie: cookie };
     if (testDenials) {
       assert.equal((await postForm("/authorize", { handle, key: "0".repeat(64) }, consentHeaders)).status, 403);
-      assert.equal((await postForm("/authorize", { handle, key: ownerKey }, { Origin: origin })).status, 400);
+      assert.equal((await postForm("/authorize", { handle, key: approvalKey }, { Origin: origin })).status, 400);
     }
-    const approved = await postForm("/authorize", { handle, key: ownerKey }, consentHeaders);
+    const approved = await postForm("/authorize", { handle, key: approvalKey }, consentHeaders);
     assert.equal(approved.status, 303, await approved.clone().text());
     if (testDenials) {
-      assert.equal((await postForm("/authorize", { handle, key: ownerKey }, consentHeaders)).status, 400);
+      assert.equal((await postForm("/authorize", { handle, key: approvalKey }, consentHeaders)).status, 400);
     }
     const callbackURL = new URL(approved.headers.get("Location"));
     assert.equal(callbackURL.origin, new URL(callback).origin);
@@ -126,6 +127,7 @@ test("MCP OAuth grants are restricted and individually revocable", async () => {
       grant_type: "refresh_token", client_id: first.client_id, refresh_token: first.refresh_token, resource,
     });
     assert.equal(refresh.status, 400);
+    assert.equal((await refresh.json()).error, "invalid_grant");
   } finally {
     await worker.dispose();
   }

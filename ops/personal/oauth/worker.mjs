@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { DurableObject } from "cloudflare:workers";
-import OAuthProvider, { OAuthError } from "@cloudflare/workers-oauth-provider";
+import OAuthProvider, { AuthorizationError, OAuthError } from "@cloudflare/workers-oauth-provider";
 
 const scope = "messages:read";
 const owner = "personal-owner";
@@ -79,7 +79,7 @@ const admin = {
         return new Response("Invalid consent request", { status: 400 });
       }
       const form = new URLSearchParams(await request.text());
-      if (!sameSecret(form.get("key"), env.OWNER_KEY)) {
+      if (!sameSecret(form.get("key"), env.APPROVAL_KEY)) {
         return new Response("Forbidden", { status: 403 });
       }
       const approved = await oauth.approveConsent(request, form.get("handle"), { scope: [scope] });
@@ -124,7 +124,7 @@ const admin = {
 
 const fixture = {
   async fetch(request, env, ctx) {
-    if (ctx.auth?.userId !== owner || !await registry(env).permits(ctx.props?.connectionId, ctx.auth.clientId)) {
+    if (ctx.auth?.userId !== owner || !ctx.auth.scope.includes(scope) || !await registry(env).permits(ctx.props?.connectionId, ctx.auth.clientId)) {
       const metadata = `${env.PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp`;
       return new Response("Unauthorized", {
         status: 401,
@@ -180,7 +180,7 @@ export default {
       tokenExchangeCallback: async (exchange) => {
         if (exchange.userId !== owner ||
             !await registry(env).permits(exchange.props?.connectionId, exchange.clientId)) {
-          throw new OAuthError("invalid_grant");
+          throw new OAuthError("invalid_grant", { description: "Connection revoked" });
         }
       },
       scopesSupported: [scope],
@@ -189,8 +189,11 @@ export default {
     });
     try {
       return await provider.fetch(request, env, ctx);
-    } catch {
-      return new Response("Invalid request", { status: 400 });
+    } catch (error) {
+      if (error instanceof AuthorizationError) {
+        return new Response("Invalid authorization request", { status: 400 });
+      }
+      throw error;
     }
   },
 };
