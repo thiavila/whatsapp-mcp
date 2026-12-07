@@ -6,7 +6,8 @@
     "test": "node --test smoke.test.mjs"
   },
   "dependencies": {
-    "@cloudflare/workers-oauth-provider": "1.4.0"
+    "@cloudflare/workers-oauth-provider": "1.4.0",
+    "jose": "6.2.3"
   },
   "devDependencies": {
     "esbuild": "0.28.2",

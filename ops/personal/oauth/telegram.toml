@@ -27,3 +27,7 @@ new_sqlite_classes = ["ConnectionRegistry"]
 [[vpc_services]]
 binding = "ORIGIN"
 service_id = "01a25139-7fd7-7a50-926d-15d0342ec0f8"
+
+[[vpc_services]]
+binding = "AUDIT"
+service_id = "01a2519c-0799-7620-be91-8c8275e0e3f7"

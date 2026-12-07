@@ -36,8 +36,11 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           OWNER_KEY: ${{ secrets.PERSONAL_MCP_OWNER_KEY }}
-          APPROVAL_KEY: ${{ secrets.PERSONAL_MCP_APPROVAL_KEY }}
+          GOOGLE_CLIENT_ID: ${{ secrets.PERSONAL_MCP_GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.PERSONAL_MCP_GOOGLE_CLIENT_SECRET }}
+          GOOGLE_ALLOWED_EMAIL: ${{ secrets.PERSONAL_MCP_GOOGLE_ALLOWED_EMAIL }}
           ORIGIN_TOKEN: ${{ secrets.PERSONAL_MCP_ORIGIN_TOKEN }}
+          AUDIT_TOKEN: ${{ secrets.PERSONAL_MCP_AUDIT_TOKEN }}
         run: |
           set -euo pipefail
           case "$SERVICE" in whatsapp|telegram) ;; *) exit 2 ;; esac
@@ -45,12 +48,15 @@ jobs:
           secret_file=$(mktemp)
           trap 'python3 -c "from pathlib import Path; import sys; Path(sys.argv[1]).unlink(missing_ok=True)" "$secret_file"' EXIT
           node --input-type=module -e '
-            const { OWNER_KEY, APPROVAL_KEY, ORIGIN_TOKEN } = process.env
-            const keys = [OWNER_KEY, APPROVAL_KEY, ORIGIN_TOKEN]
-            if (!keys.every(key => /^[0-9a-f]{64}$/.test(key ?? "")) || new Set(keys).size !== 3) {
-              throw new Error("Set three distinct 256-bit keys")
+            const { OWNER_KEY, ORIGIN_TOKEN, AUDIT_TOKEN, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_ALLOWED_EMAIL } = process.env
+            const keys = [OWNER_KEY, ORIGIN_TOKEN, AUDIT_TOKEN]
+            if (!keys.every(key => /^[0-9a-f]{64}$/.test(key ?? "")) || new Set(keys).size !== keys.length) {
+              throw new Error("Set distinct 256-bit keys")
             }
-            process.stdout.write(JSON.stringify({ OWNER_KEY, APPROVAL_KEY, ORIGIN_TOKEN }))
+            if (!GOOGLE_CLIENT_ID?.endsWith(".apps.googleusercontent.com") || !GOOGLE_CLIENT_SECRET || !GOOGLE_ALLOWED_EMAIL?.endsWith("@gmail.com") || GOOGLE_ALLOWED_EMAIL !== GOOGLE_ALLOWED_EMAIL.toLowerCase()) {
+              throw new Error("Set the Google web client and personal account")
+            }
+            process.stdout.write(JSON.stringify({ OWNER_KEY, ORIGIN_TOKEN, AUDIT_TOKEN, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_ALLOWED_EMAIL }))
           ' > "$secret_file"
           ./node_modules/.bin/wrangler deploy --config "$SERVICE.toml" --secrets-file "$secret_file"
       - name: Check OAuth discovery and deny anonymous use

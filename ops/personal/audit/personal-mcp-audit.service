@@ -1,0 +1,24 @@
+[Unit]
+Description=Private audit for personal MCPs
+
+[Service]
+DynamicUser=yes
+StateDirectory=personal-mcp-audit
+StateDirectoryMode=0700
+UMask=0077
+WorkingDirectory=/opt/personal-mcp/current/audit
+LoadCredential=whatsapp:/etc/personal-mcp/audit-whatsapp.token
+LoadCredential=telegram:/etc/personal-mcp/audit-telegram.token
+ExecStart=/opt/personal-mcp/current/origin/.venv/bin/python -B -m uvicorn app:app --host 127.0.0.1 --port 18788 --no-access-log
+IPAddressDeny=any
+IPAddressAllow=localhost
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+InaccessiblePaths=-/var/lib/personal-mcp-whatsapp -/var/lib/personal-mcp-whatsapp-history -/var/lib/personal-mcp-telegram
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
