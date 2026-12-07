@@ -2,6 +2,9 @@ import { timingSafeEqual } from "node:crypto";
 import { DurableObject } from "cloudflare:workers";
 import OAuthProvider, { AuthorizationError, OAuthError } from "@cloudflare/workers-oauth-provider";
 
+import { audit, auditedResponse, clientTag, inspectRpc, rpcOutcome } from "./audit.mjs";
+import { callbackPath, exchangeGoogleCode, googleConfigured, googleRedirect } from "./google.mjs";
+
 const scope = "messages:read";
 const owner = "personal-owner";
 const fixtureGrantLifetime = 86400;
@@ -13,6 +16,15 @@ const personalServices = new Map([
 const registry = (env) => env.CONNECTIONS.getByName(owner);
 
 export class ConnectionRegistry extends DurableObject {
+  async pinOwner(subject) {
+    return this.ctx.storage.transaction(async (transaction) => {
+      const recorded = await transaction.get("subject");
+      if (recorded !== undefined) return recorded === subject;
+      await transaction.put("subject", subject);
+      return true;
+    });
+  }
+
   async allow(id, clientId, lifetime) {
     await this.ctx.storage.put(id, { clientId, expiresAt: Date.now() + lifetime * 1000 });
   }
@@ -51,13 +63,35 @@ function ownerAuthorized(request, env) {
   return header?.startsWith("Bearer ") && sameSecret(header.slice(7), env.OWNER_KEY);
 }
 
+async function completeConnection(request, headers, env, privateOrigin) {
+  const connectionId = crypto.randomUUID();
+  if (privateOrigin && !await audit(env, {
+    operation: "authorize", clientId: request.clientId, grant: connectionId, outcome: "allowed", reason: "ok",
+  })) {
+    return new Response("Audit service unavailable", { status: 503, headers });
+  }
+  const { redirectTo } = await env.OAUTH_PROVIDER.completeAuthorization({
+    request,
+    userId: owner,
+    metadata: privateOrigin ? { service: env.PERSONAL_SERVICE } : { fixture: true },
+    scope: [scope],
+    props: { connectionId },
+    revokeExistingGrants: false,
+  });
+  const lifetime = privateOrigin ? personalGrantLifetime : fixtureGrantLifetime;
+  await registry(env).allow(connectionId, request.clientId, lifetime);
+  headers.set("Location", redirectTo);
+  headers.set("Cache-Control", "no-store");
+  return new Response(null, { status: 303, headers });
+}
+
 const admin = {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
     const method = request.method;
     const oauth = env.OAUTH_PROVIDER;
     const privateOrigin = env.ORIGIN_MODE === "private";
-    if (privateOrigin && !personalServices.has(env.PERSONAL_SERVICE)) {
+    if (privateOrigin && (!personalServices.has(env.PERSONAL_SERVICE) || !googleConfigured(env))) {
       return new Response("Private MCP service unavailable", { status: 503 });
     }
     if (path === "/authorize" && method === "GET") {
@@ -79,8 +113,8 @@ const admin = {
         <p>Callback: ${escape(client.redirectUri)}</p>
         <form method="post" action="/authorize">
           <input type="hidden" name="handle" value="${escape(consent.handle)}">
-          <label>Owner approval key <input name="key" type="password" required></label>
-          <button type="submit">Approve read-only access</button>
+          ${privateOrigin ? '<button type="submit">Continue with Google</button>' :
+            '<label>Owner approval key <input name="key" type="password" required></label><button type="submit">Approve read-only access</button>'}
         </form>`, { headers: consent.headers });
     }
 
@@ -90,31 +124,43 @@ const admin = {
         return new Response("Invalid consent request", { status: 400 });
       }
       const form = new URLSearchParams(await request.text());
-      if (!sameSecret(form.get("key"), env.APPROVAL_KEY)) {
+      if (!privateOrigin && !sameSecret(form.get("key"), env.APPROVAL_KEY)) {
         return new Response("Forbidden", { status: 403 });
       }
       const approved = await oauth.approveConsent(request, form.get("handle"), { scope: [scope] });
-      const connectionId = crypto.randomUUID();
-      const { redirectTo } = await oauth.completeAuthorization({
-        request: approved.request,
-        userId: owner,
-        metadata: privateOrigin ? { service: env.PERSONAL_SERVICE } : { fixture: true },
-        scope: [scope],
-        props: { connectionId },
-        revokeExistingGrants: false,
-      });
-      const lifetime = privateOrigin ? personalGrantLifetime : fixtureGrantLifetime;
-      await registry(env).allow(connectionId, approved.request.clientId, lifetime);
-      approved.headers.set("Location", redirectTo);
-      approved.headers.set("Cache-Control", "no-store");
-      return new Response(null, { status: 303, headers: approved.headers });
+      if (privateOrigin) return googleRedirect(oauth, approved, env);
+      return completeConnection(approved.request, approved.headers, env, false);
+    }
+
+    if (privateOrigin && path === callbackPath && method === "GET") {
+      const upstream = await oauth.finishUpstream(request);
+      const code = new URL(request.url).searchParams.get("code");
+      upstream.headers.set("Cache-Control", "no-store");
+      upstream.headers.set("Referrer-Policy", "no-referrer");
+      let subject;
+      if (code && code.length <= 2048) {
+        try {
+          subject = await exchangeGoogleCode(code, upstream.data, env);
+        } catch {
+          // Token verification and upstream failures both deny the request.
+        }
+      }
+      if (!subject || !await env.CONNECTIONS.getByName("google-identity").pinOwner(subject)) {
+        const correlation = await audit(env, {
+          operation: "authorize", clientId: upstream.request.clientId, outcome: "denied", reason: "identity",
+        });
+        return auditedResponse(new Response("Google sign-in refused", { status: 403, headers: upstream.headers }), correlation);
+      }
+      return completeConnection(upstream.request, upstream.headers, env, true);
     }
 
     if (path === "/owner/grants" && method === "GET") {
       if (!ownerAuthorized(request, env)) {
         return new Response("Forbidden", { status: 403 });
       }
-      return Response.json({ items: await registry(env).list() }, {
+      const grants = await registry(env).list();
+      const items = await Promise.all(grants.map(async (grant) => ({ ...grant, auditClient: await clientTag(grant.clientId) })));
+      return Response.json({ items }, {
         headers: { "Cache-Control": "no-store" },
       });
     }
@@ -134,7 +180,7 @@ const admin = {
   },
 };
 
-async function forwardPrivate(request, env) {
+async function forwardPrivate(request, env, body) {
   if (!env.ORIGIN ||
       !/^[a-f0-9]{64}$/.test(env.ORIGIN_TOKEN ?? "") ||
       personalServices.get(env.PERSONAL_SERVICE) !== env.ORIGIN_PORT) {
@@ -150,7 +196,7 @@ async function forwardPrivate(request, env) {
   const response = await env.ORIGIN.fetch(`http://127.0.0.1:${env.ORIGIN_PORT}/mcp`, {
     method: "POST",
     headers,
-    body: request.body,
+    body,
     redirect: "manual",
   });
   if (response.status === 401 || (response.status >= 300 && response.status < 400)) {
@@ -165,18 +211,31 @@ async function forwardPrivate(request, env) {
 
 const protectedMcp = {
   async fetch(request, env, ctx) {
+    const privateOrigin = env.ORIGIN_MODE === "private";
     if (ctx.auth?.userId !== owner || !ctx.auth.scope.includes(scope) || !await registry(env).permits(ctx.props?.connectionId, ctx.auth.clientId)) {
       const metadata = `${env.PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp`;
-      return new Response("Unauthorized", {
-        status: 401,
-        headers: { "WWW-Authenticate": `Bearer error="invalid_token", resource_metadata="${metadata}"` },
-      });
+      const headers = { "WWW-Authenticate": `Bearer error="invalid_token", resource_metadata="${metadata}"` };
+      if (privateOrigin) {
+        const correlation = await audit(env, {
+          clientId: ctx.auth?.clientId, grant: ctx.props?.connectionId,
+          outcome: "denied", reason: "revoked",
+        });
+        if (correlation) headers["X-MCP-Correlation-ID"] = correlation;
+      }
+      return new Response("Unauthorized", { status: 401, headers });
     }
     if (new URL(request.url).pathname !== "/mcp" || request.method !== "POST") {
       return new Response("Not found", { status: 404 });
     }
-    if (env.ORIGIN_MODE === "private") {
-      return forwardPrivate(request, env);
+    if (privateOrigin) {
+      const { operation, tool, body, tooLarge } = await inspectRpc(request);
+      const response = tooLarge ? new Response("Request too large", { status: 413 }) :
+        await forwardPrivate(request, env, body).catch(() => new Response("Private MCP service unavailable", { status: 502 }));
+      const correlation = await audit(env, {
+        operation, tool, clientId: ctx.auth.clientId, grant: ctx.props.connectionId,
+        ...await rpcOutcome(response),
+      });
+      return auditedResponse(response, correlation);
     }
     if (env.ORIGIN_MODE && env.ORIGIN_MODE !== "fixture") {
       return new Response("MCP service unavailable", { status: 503 });
@@ -227,7 +286,19 @@ export default {
       tokenExchangeCallback: async (exchange) => {
         if (exchange.userId !== owner ||
             !await registry(env).permits(exchange.props?.connectionId, exchange.clientId)) {
+          if (env.ORIGIN_MODE === "private" && exchange.grantType === "refresh_token") {
+            await audit(env, {
+              operation: "refresh", clientId: exchange.clientId, grant: exchange.props?.connectionId,
+              outcome: "denied", reason: "revoked",
+            });
+          }
           throw new OAuthError("invalid_grant", { description: "Connection revoked" });
+        }
+        if (env.ORIGIN_MODE === "private" && exchange.grantType === "refresh_token" && !await audit(env, {
+          operation: "refresh", clientId: exchange.clientId, grant: exchange.props.connectionId,
+          outcome: "allowed", reason: "ok",
+        })) {
+          throw new OAuthError("temporarily_unavailable", { statusCode: 503 });
         }
       },
       scopesSupported: [scope],
@@ -235,7 +306,13 @@ export default {
       resourceMetadata: { resource: `${env.PUBLIC_ORIGIN}/mcp` },
     });
     try {
-      return await provider.fetch(request, env, ctx);
+      const response = await provider.fetch(request, env, ctx);
+      if (env.ORIGIN_MODE === "private" && new URL(request.url).pathname === "/mcp" &&
+          response.status === 401 && !response.headers.has("X-MCP-Correlation-ID")) {
+        const correlation = await audit(env, { outcome: "denied", reason: "unauthorized" });
+        return auditedResponse(response, correlation);
+      }
+      return response;
     } catch (error) {
       if (error instanceof AuthorizationError) {
         return new Response("Invalid authorization request", { status: 400 });

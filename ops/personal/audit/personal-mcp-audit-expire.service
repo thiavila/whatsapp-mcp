@@ -1,0 +1,20 @@
+[Unit]
+Description=Expire private personal MCP audit metadata
+After=personal-mcp-audit.service
+Requires=personal-mcp-audit.service
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+User=personal-mcp-audit
+Group=personal-mcp-audit
+StateDirectory=personal-mcp-audit
+StateDirectoryMode=0700
+UMask=0077
+WorkingDirectory=/opt/personal-mcp/current/audit
+ExecStart=/usr/bin/python3 -B /opt/personal-mcp/current/audit/store.py expire
+IPAddressDeny=any
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict

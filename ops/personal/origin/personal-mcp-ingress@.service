@@ -5,6 +5,8 @@ Requires=personal-mcp-%i.service
 
 [Service]
 DynamicUser=yes
+User=personal-mcp-ingress-%i
+Group=personal-mcp-ingress-%i
 SupplementaryGroups=personal-mcp-%i-reader
 WorkingDirectory=/opt/personal-mcp/current/origin
 EnvironmentFile=/etc/personal-mcp/origin-%i.env
@@ -18,7 +20,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
-InaccessiblePaths=-/var/lib/personal-mcp-whatsapp -/var/lib/personal-mcp-whatsapp-history -/var/lib/personal-mcp-telegram
+InaccessiblePaths=-/var/lib/personal-mcp-whatsapp -/var/lib/personal-mcp-whatsapp-history -/var/lib/personal-mcp-telegram -/var/lib/personal-mcp-audit
 Restart=on-failure
 RestartSec=5s
 

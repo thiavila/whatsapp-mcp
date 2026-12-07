@@ -46,6 +46,8 @@ def main():
         run([python, '-m', 'compileall', '-q', *[str(p) for p in server.glob('*.py')]])
         run([python, '-m', 'unittest', 'discover', '-s', str(server / 'tests')], server)
         run([python, '-m', 'unittest', 'test_app'], ROOT / 'ops/personal/origin')
+        run([python, '-m', 'unittest', 'discover'], ROOT / 'ops/personal/audit')
+        run([python, '-m', 'unittest', 'discover'], ROOT / 'ops/personal/pipeline')
         # Deployment control is stdlib-only; synthetic transition tests.
         if (ROOT / 'tests/maintenance').exists():
             run([python, '-m', 'unittest', 'discover', '-s', 'tests/maintenance'])

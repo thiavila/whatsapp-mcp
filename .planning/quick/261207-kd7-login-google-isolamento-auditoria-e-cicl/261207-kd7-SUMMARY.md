@@ -1,0 +1,7 @@
+# Estado da implementação
+
+- Integração de login Google no Worker com PKCE em ambos os fluxos, consentimento por cliente, validação de assinatura e claims e vínculo ao primeiro identificador confirmado. A referência da identidade vem do inventário pessoal autorizado. Os testes usam credenciais e identidades sintéticas.
+- Auditoria com VPC e credenciais separadas por serviço, banco e identidade dedicados no servidor. O formato aceita apenas campos conhecidos, com consulta por tempo, cliente e resultado e limpeza em 90 dias. Testes sintéticos verificam isolamento dos clientes, recusa, remoção por retenção e preservação de conteúdo.
+- O pipeline atestado inclui auditoria. Instalador passou a separar estágio, ativação e rollback, com health checks e recuperação de uma transição interrompida. Os testes locais simulam as transições, catálogo e preservação de sessão/histórico.
+- Evidência do Hetzner: gateway e dashboard do Hermes têm UID 1000 e grupo sudo, sem NoNewPrivileges. Permissões de arquivo impedem leitura direta dos arquivos pessoais pelo UID, mas um teste restrito reproduziu sudo para consultar somente o próprio UID de destino e retornou 0. O isolamento exigido ainda depende de migrar o runtime Hermes para uma identidade sem acesso administrativo, com preservação dos serviços e rollback.
+- Nenhuma mudança deste conjunto foi ativada no Hetzner ou nos endpoints públicos. Publicação, validação com clientes e teste real de atualização/rollback seguem pendentes de revisão, CI e isolamento do Hermes.

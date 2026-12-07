@@ -1,0 +1,9 @@
+[Unit]
+Description=Apply 90-day retention to private personal MCP audit metadata
+
+[Timer]
+OnCalendar=hourly
+Persistent=yes
+
+[Install]
+WantedBy=timers.target
