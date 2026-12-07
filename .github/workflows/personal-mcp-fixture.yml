@@ -1,0 +1,74 @@
+name: Personal MCP OAuth fixture
+on:
+  pull_request:
+    paths:
+      - ops/personal/oauth/**
+      - .github/workflows/personal-mcp-fixture.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  test-oauth:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: ops/personal/oauth
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+      - run: npm test
+
+  deploy-fixture:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: test-oauth
+    environment: personal-mcp-staging
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: ops/personal/oauth
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+      - name: Deploy synthetic endpoint
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          OWNER_KEY: ${{ secrets.PERSONAL_MCP_OWNER_KEY }}
+          APPROVAL_KEY: ${{ secrets.PERSONAL_MCP_APPROVAL_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          secret_file=$(mktemp)
+          trap 'rm -f -- "$secret_file"' EXIT
+          node --input-type=module -e '
+            const { OWNER_KEY, APPROVAL_KEY } = process.env
+            if (![OWNER_KEY, APPROVAL_KEY].every(key => /^[0-9a-f]{64}$/.test(key ?? "")) ||
+                OWNER_KEY === APPROVAL_KEY) {
+              throw new Error("Set distinct 256-bit hex approval and owner keys")
+            }
+            process.stdout.write(JSON.stringify({ OWNER_KEY, APPROVAL_KEY }))
+          ' > "$secret_file"
+          ./node_modules/.bin/wrangler deploy --secrets-file "$secret_file"
+      - name: Verify protection and discovery
+        run: |
+          curl --fail --silent --show-error --retry 5 --retry-all-errors \
+            https://mcp-teste.avila.ventures/.well-known/oauth-protected-resource/mcp \
+            | jq -e '.resource == "https://mcp-teste.avila.ventures/mcp"'
+          code=$(curl --silent --show-error --output /dev/null --write-out "%{http_code}" \
+            --header 'Content-Type: application/json' \
+            --data '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+            https://mcp-teste.avila.ventures/mcp)
+          test "$code" = 401
