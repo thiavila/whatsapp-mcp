@@ -19,6 +19,23 @@ class HermesControlTests(unittest.TestCase):
         return ('{ path='+argv[0]+' ; argv[]='+' '.join(argv)+
                 ' ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }')
 
+    def test_dormant_wal_schema_and_snapshot_adopt_empty_reader_sidecars(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);home=root/'home';home.mkdir();db=home/'state.db'
+            with closing(sqlite3.connect(db)) as connection:
+                connection.execute('CREATE TABLE sessions(id INTEGER PRIMARY KEY, value TEXT)')
+                connection.commit()
+                self.assertEqual(connection.execute('PRAGMA journal_mode=WAL').fetchone()[0],'wal')
+                connection.execute("INSERT INTO sessions(value) VALUES('checkpointed')")
+                connection.commit()
+            wal=db.with_name(db.name+'-wal');shm=db.with_name(db.name+'-shm')
+            self.assertFalse(wal.exists());self.assertFalse(shm.exists())
+            with patch.object(hermes_executor,'HOME',home):
+                self.assertEqual(len(hermes_executor.managed_database_schema(db)),64)
+                hermes_executor.snapshot(root/'snapshot')
+            self.assertTrue(wal.exists());self.assertEqual(wal.stat().st_size,0)
+            self.assertTrue(shm.exists())
+
     def version_output(self,version,sha,root):
         return (f'Hermes Agent v{version} (2026.9.24) · stable · local {sha[:12]}\n'
                 f'Install directory: {root}\nInstall method: git')
@@ -309,6 +326,46 @@ class HermesControlTests(unittest.TestCase):
             with closing(sqlite3.connect(restored)) as connection:
                 self.assertEqual(connection.execute('SELECT value FROM sessions').fetchone()[0],'synthetic')
             self.assertEqual(output.stat().st_mode&0o777,0o600)
+
+    def test_database_inventory_is_limited_to_managed_live_store_roots(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home=Path(temporary)/'home';home.mkdir()
+            managed=[home/'state.db',home/'shared-state.db',home/'cron/executions.db',
+                     home/'profiles/live/state.db',home/'profiles/live/cron/executions.db']
+            ignored=[home/'profiles/live/state-snapshots/old/state.db',
+                     home/'profiles/live/home/.hermes/state.db',
+                     home/'profiles/live/browser/Default/cache.db',
+                     home/'projects/sandbox/project.db']
+            for path in managed+ignored:
+                path.parent.mkdir(parents=True,exist_ok=True)
+                with closing(sqlite3.connect(path)) as connection,connection:
+                    connection.execute('CREATE TABLE stable(id INTEGER)')
+            with patch.object(hermes_executor,'HOME',home):
+                self.assertEqual(hermes_executor.databases(),sorted(managed))
+
+    def test_database_inventory_rejects_symlinked_managed_roots(self):
+        for relative in ['.','cron','profiles/live','profiles/live/cron']:
+            with self.subTest(root=relative),tempfile.TemporaryDirectory() as temporary:
+                base=Path(temporary);outside=base/'outside';outside.mkdir();home=base/'home'
+                if relative=='.':home.symlink_to(outside,target_is_directory=True)
+                else:
+                    home.mkdir();target=home/relative;target.parent.mkdir(parents=True,exist_ok=True)
+                    target.symlink_to(outside,target_is_directory=True)
+                with patch.object(hermes_executor,'HOME',home), \
+                     self.assertRaisesRegex(ValueError,'real directory'):
+                    hermes_executor.databases()
+
+    def test_live_schema_integrity_check_ignores_cache_but_not_managed_database(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home=Path(temporary)/'home';home.mkdir()
+            managed=home/'state.db';cache=home/'profiles/live/browser/Default/cache.db'
+            for path in [managed,cache]:
+                path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(b'not sqlite')
+            with patch.object(hermes_executor,'HOME',home):
+                with self.assertRaises(sqlite3.DatabaseError):
+                    hermes_executor.live_schemas()
+                managed.unlink()
+                self.assertEqual(hermes_executor.live_schemas(),{})
 
     def test_failed_canary_is_not_repeated_on_every_poll(self):
         with tempfile.TemporaryDirectory() as temporary:

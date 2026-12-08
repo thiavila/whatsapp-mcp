@@ -5,7 +5,7 @@ operator must supply the hashes and transaction coordinates printed by the
 private incident record.  All discovery is read-only until preflight has
 proved the complete repair plan.
 """
-from contextlib import closing
+from contextlib import closing,contextmanager
 import hashlib
 import io
 import json
@@ -20,6 +20,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import zipfile
 
 import executor as common
 import hermes_executor as hermes
@@ -62,6 +63,34 @@ ALLOWED_ADDITIONS={
     'index:idx_cron_incidents_state',
     'index:sqlite_autoindex_cron_incidents_1',
 }
+# Exact sqlite_master SQL emitted by the sealed v0.22.6 initializer. Preflight
+# independently runs that initializer on every private copy and requires this
+# byte-for-byte result before any live database is opened writable.
+INCIDENT_MIGRATION_SQL=(
+    """CREATE TABLE cron_incidents (
+             id            TEXT PRIMARY KEY,
+             job_id        TEXT NOT NULL,
+             error_sig     TEXT NOT NULL,
+             state         TEXT NOT NULL,
+             failure_type  TEXT NOT NULL DEFAULT 'unknown',
+             first_seen_at TEXT NOT NULL,
+             last_seen_at  TEXT NOT NULL,
+             acked_at      TEXT,
+             alerted_at    TEXT,
+             closed_at     TEXT,
+             error         TEXT NOT NULL,
+             output_file   TEXT
+           )""",
+    'CREATE INDEX idx_cron_incidents_job ON cron_incidents(job_id)',
+    'CREATE INDEX idx_cron_incidents_state ON cron_incidents(state)',
+)
+INCIDENT_SCHEMA_DRIFT_PATHS=frozenset({
+    'state.db','shared-state.db','cron/executions.db',
+    *{f'profiles/{profile}/{name}'
+      for profile in ('indexa-roberto','melancia-lismeri','melancia-manager','melancia-roberto',
+                      'memo-vic','revella-carol','whats-monica')
+      for name in ('state.db','cron/executions.db')},
+})
 TOMBSTONE_SCHEMA=1
 LEGACY_PENDING_KEYS={'backup','candidate_sha','previous_sha','run_id','schemas',
                      'sqlite_archive_sha256','units'}
@@ -73,6 +102,7 @@ COMPLETION_KEYS={'schema','spec','candidate_root','source_candidate_identity','r
                  'request','receipt_identity',
                  'external_evidence','pending_identity','intervention_identity',
                  'sqlite_archive_identity','backup_sources','database_before','database_content_before',
+                 'database_identities','database_migrations',
                  'reconciled_schemas',
                  'installed_before','config_hashes','telegram_adapters','gateway_pid','archive_plan',
                  'units','phase','migrated_profiles','aligned','archived','started_at'}
@@ -141,62 +171,323 @@ def validate_preflight_unit_states(units):
         raise ValueError('transitional systemd ActiveState before reconciliation: '+','.join(transitional))
 
 
-def db_inventory(path):
-    # mode=ro deliberately includes a live WAL; immutable=1 could silently
-    # inspect an older main file while the gateway is running.
-    with closing(sqlite3.connect(f'file:{path}?mode=ro',uri=True)) as db:
-        if db.execute('PRAGMA quick_check').fetchall()!=[('ok',)]:raise ValueError('cron database quick_check failed')
-        objects={kind+':'+name:[table,sql] for kind,name,table,sql in
-                 db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name")}
-        tables=[key.split(':',1)[1] for key in objects
-                if key.startswith('table:') and not key.startswith('table:sqlite_')]
-        counts={name:db.execute('SELECT count(*) FROM "'+name.replace('"','""')+'"').fetchone()[0]
-                for name in tables}
-        incidents=(db.execute('SELECT count(*) FROM cron_incidents').fetchone()[0]
-                   if 'table:cron_incidents' in objects else None)
+def _db_inventory_connection(db):
+    if db.execute('PRAGMA quick_check').fetchall()!=[('ok',)]:
+        raise ValueError('cron database quick_check failed')
+    objects={kind+':'+name:[table,sql] for kind,name,table,sql in
+             db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name")}
+    tables=[key.split(':',1)[1] for key in objects
+            if key.startswith('table:') and not key.startswith('table:sqlite_')]
+    counts={name:db.execute('SELECT count(*) FROM "'+name.replace('"','""')+'"').fetchone()[0]
+            for name in tables}
+    incidents=(db.execute('SELECT count(*) FROM cron_incidents').fetchone()[0]
+               if 'table:cron_incidents' in objects else None)
     return {'objects':objects,'counts':counts,'incidents':incidents}
 
 
-def db_content_digest(path,tables):
-    """Hash existing logical rows without persisting their potentially sensitive contents."""
-    path=Path(path);before=path.lstat()
-    if not stat.S_ISREG(before.st_mode) or stat.S_IMODE(before.st_mode)&0o077:
-        raise ValueError('cron database must be a private regular file')
+def _db_inventory_fd(descriptor,expected_identity=None,sqlite_uri=None,opened=None):
+    identity=hermes._file_identity_fd(descriptor)
+    if expected_identity is not None and identity!=expected_identity:
+        raise ValueError('cron database identity changed before inventory')
+    uri=sqlite_uri or f'file:/proc/self/fd/{descriptor}?mode=ro'
+    with closing(sqlite3.connect(uri,uri=True)) as db:
+        if opened is not None:hermes.adopt_sqlite_reader_unit(opened,db)
+        result=_db_inventory_connection(db)
+    if hermes._file_identity_fd(descriptor)!=identity:
+        raise ValueError('cron database changed during inventory')
+    return result
+
+
+def db_inventory(path):
+    # The proc-fd URI makes SQLite open the already-pinned inode rather than
+    # resolving the managed pathname a second time.
+    with hermes.pinned_database(Path(path).absolute(),managed=False) as opened:
+        result=_db_inventory_fd(opened.fd,opened.entry,hermes.sqlite_read_uri(opened),opened)
+        hermes.assert_sqlite_unit(opened,label='cron database inventory')
+        return result
+
+
+def _db_content_digest_connection(db,tables):
     digest=hashlib.sha256()
-    with closing(sqlite3.connect(f'file:{path}?mode=ro',uri=True)) as db:
+    for table in sorted(tables):
+        quoted='"'+table.replace('"','""')+'"';digest.update(table.encode()+b'\0')
+        columns=len(db.execute('PRAGMA table_info('+quoted+')').fetchall())
+        if columns<1:raise ValueError('cron database table has no columns')
+        order=','.join(str(index) for index in range(1,columns+1))
+        cursor=db.execute('SELECT * FROM '+quoted+' ORDER BY '+order)
+        for row in cursor:
+            digest.update(b'R')
+            for value in row:
+                if value is None:data=b'';kind=b'n'
+                elif isinstance(value,bytes):data=value;kind=b'b'
+                elif isinstance(value,str):data=value.encode();kind=b's'
+                elif isinstance(value,int):data=str(value).encode();kind=b'i'
+                elif isinstance(value,float):data=value.hex().encode();kind=b'f'
+                else:raise ValueError('unsupported SQLite value type')
+                digest.update(kind+len(data).to_bytes(8,'big')+data)
+    return digest.hexdigest()
+
+
+def _db_content_digest_fd(descriptor,tables,expected_identity=None,sqlite_uri=None,opened=None):
+    """Hash existing logical rows without persisting their potentially sensitive contents."""
+    identity=hermes._file_identity_fd(descriptor)
+    if expected_identity is not None and identity!=expected_identity:
+        raise ValueError('cron database identity changed before hashing')
+    uri=sqlite_uri or f'file:/proc/self/fd/{descriptor}?mode=ro'
+    with closing(sqlite3.connect(uri,uri=True)) as db:
+        if opened is not None:hermes.adopt_sqlite_reader_unit(opened,db)
         data_version=db.execute('PRAGMA data_version').fetchone()[0]
         db.execute('BEGIN')
-        for table in sorted(tables):
-            quoted='"'+table.replace('"','""')+'"';digest.update(table.encode()+b'\0')
-            columns=len(db.execute('PRAGMA table_info('+quoted+')').fetchall())
-            if columns<1:raise ValueError('cron database table has no columns')
-            order=','.join(str(index) for index in range(1,columns+1))
-            cursor=db.execute('SELECT * FROM '+quoted+' ORDER BY '+order)
-            for row in cursor:
-                digest.update(b'R')
-                for value in row:
-                    if value is None:data=b'';kind=b'n'
-                    elif isinstance(value,bytes):data=value;kind=b'b'
-                    elif isinstance(value,str):data=value.encode();kind=b's'
-                    elif isinstance(value,int):data=str(value).encode();kind=b'i'
-                    elif isinstance(value,float):data=value.hex().encode();kind=b'f'
-                    else:raise ValueError('unsupported SQLite value type')
-                    digest.update(kind+len(data).to_bytes(8,'big')+data)
+        result=_db_content_digest_connection(db,tables)
         db.execute('COMMIT')
         if db.execute('PRAGMA data_version').fetchone()[0]!=data_version:
             raise ValueError('cron database changed while hashing')
-    after=path.lstat()
-    fields=lambda value:(value.st_dev,value.st_ino,value.st_size,value.st_mode,value.st_uid,
-                         value.st_gid,value.st_mtime_ns,value.st_ctime_ns)
-    if fields(before)!=fields(after):raise ValueError('cron database entry changed while hashing')
-    return digest.hexdigest()
+    if hermes._file_identity_fd(descriptor)!=identity:
+        raise ValueError('cron database changed while hashing')
+    return result
+
+
+def db_content_digest(path,tables):
+    with hermes.pinned_database(Path(path).absolute(),managed=False) as opened:
+        result=_db_content_digest_fd(opened.fd,tables,opened.entry,
+                                     hermes.sqlite_read_uri(opened),opened)
+        hermes.assert_sqlite_unit(opened,label='cron database content')
+        return result
 
 
 def expected_databases():
     return {name:hermes.HOME/'profiles'/name/'cron/executions.db' for name in EXPECTED_PROFILES}
 
 
-def validate_schema_delta(before,after):
+def ledger_binding(path):
+    """Bind a live ledger to real in-HERMES_HOME ancestors and its exact entry."""
+    path=Path(path);home=Path(hermes.HOME)
+    try:relative=path.relative_to(home)
+    except ValueError:raise ValueError('cron ledger is outside HERMES_HOME') from None
+    if (len(relative.parts)!=4 or relative.parts[0]!='profiles'
+            or relative.parts[2:]!=('cron','executions.db')):
+        raise ValueError('cron ledger coordinate is not a managed profile ledger')
+    try:
+        binding=hermes.pinned_database_binding(path)
+        if stat.S_IMODE(binding['entry']['mode'])&0o077:
+            raise ValueError('cron ledger is not private')
+        return binding
+    except (OSError,ValueError) as error:raise ValueError('cron ledger ancestor is missing or unsafe') from error
+
+
+def verify_ledger_binding(path,expected,entry=True):
+    current=ledger_binding(path)
+    if current['ancestors']!=expected['ancestors'] or (entry and current['entry']!=expected['entry']):
+        raise ValueError('cron ledger path identity changed after preflight')
+    return current
+
+
+def main_inode_receipt(entry):
+    """Retain immutable ownership/coordinate fields across SQLite writes."""
+    return {key:entry[key] for key in ('device','inode','mode','uid','gid')}
+
+
+def validate_main_inode_receipt(value):
+    if (not isinstance(value,dict) or set(value)!={'device','inode','mode','uid','gid'}
+            or any(type(value[key]) is not int for key in value)
+            or value['device']<0 or value['inode']<=0 or value['uid']<0 or value['gid']<0
+            or not stat.S_ISREG(value['mode']) or stat.S_IMODE(value['mode'])&0o077):
+        raise ValueError('committed cron ledger main inode receipt is invalid')
+
+
+def verify_committed_ledger_binding(path,expected,migration):
+    """Require a committed migration to remain on its journaled main inode."""
+    current=ledger_binding(path)
+    verify_committed_ledger_snapshot(current,expected,migration)
+    return current
+
+
+def verify_committed_ledger_snapshot(current,expected,migration):
+    """Validate a committed receipt against an already-pinned ledger binding."""
+    if (not isinstance(migration,dict) or set(migration)!={'state','main'}
+            or migration.get('state')!='committed'):
+        raise ValueError('committed cron ledger migration receipt is invalid')
+    validate_main_inode_receipt(migration['main'])
+    if (migration['main']!=main_inode_receipt(expected['entry'])
+            or current['ancestors']!=expected['ancestors']
+            or main_inode_receipt(current['entry'])!=migration['main']):
+        raise ValueError('cron ledger committed inode changed')
+
+
+def bound_ledger_snapshot(path,include_content=True,content_tables=None):
+    """Inventory and bind one ledger through one pinned descriptor lifetime."""
+    # ledger_binding performs the exact managed coordinate check; repeat that
+    # check before opening so generic managed DB coordinates are not admitted.
+    path=Path(path);relative=path.relative_to(hermes.HOME)
+    if (len(relative.parts)!=4 or relative.parts[0]!='profiles'
+            or relative.parts[2:]!=('cron','executions.db')):
+        raise ValueError('cron ledger coordinate is not a managed profile ledger')
+    with hermes.pinned_database(path) as opened:
+        if stat.S_IMODE(opened.entry['mode'])&0o077:raise ValueError('cron ledger is not private')
+        binding={'ancestors':opened.ancestors,'entry':opened.entry,'unit':opened.unit}
+        sqlite_uri=hermes.sqlite_read_uri(opened)
+        inventory=_db_inventory_fd(opened.fd,opened.entry,sqlite_uri,opened)
+        tables=inventory['counts'] if content_tables is None else content_tables
+        content=(_db_content_digest_fd(opened.fd,tables,opened.entry,sqlite_uri,opened)
+                 if include_content else None)
+        hermes.assert_sqlite_unit(opened,label='cron ledger snapshot')
+    if hermes.pinned_database_binding(path)!=binding:
+        raise ValueError('cron ledger path changed during pinned inventory')
+    return binding,inventory,content
+
+
+def managed_receipt_schemas(schemas):
+    """Retain only managed stores from the immutable legacy receipt."""
+    if (not isinstance(schemas,dict)
+            or any(not isinstance(path,str) or not isinstance(schema,str)
+                   for path,schema in schemas.items())):
+        raise ValueError('pending schema inventory is invalid')
+    return {path:schema for path,schema in schemas.items() if hermes.managed_database(Path(path))}
+
+
+def managed_initializer_kind(path):
+    """Return the sealed candidate initializer for one receipt-managed store."""
+    path=Path(path)
+    if not hermes.managed_database(path):return None
+    relative=path.relative_to(hermes.HOME);parts=relative.parts
+    if relative==Path('state.db') or (len(parts)==3 and parts[0]=='profiles'
+                                      and parts[2]=='state.db'):
+        return 'state'
+    if relative==Path('shared-state.db'):return 'shared'
+    if relative==Path('cron/executions.db') or (len(parts)==4 and parts[0]=='profiles'
+                                                 and parts[2:] == ('cron','executions.db')):
+        return 'executions'
+    return None
+
+
+def official_initialize_receipt_copy(root,receipt_path,path):
+    """Run the sealed v0.22.6 initializer applicable to one isolated old copy."""
+    kind=managed_initializer_kind(receipt_path)
+    if kind is None:raise ValueError('receipt schema drift has no official candidate initializer')
+    code=("import sys; from pathlib import Path; kind=sys.argv[1]; db=Path(sys.argv[2]); "
+          "\nif kind == 'state':\n"
+          " from hermes_state import SessionDB\n SessionDB(db_path=db).close()\n"
+          " from gateway import hosted_rooms\n hosted_rooms._connect(db).close()\n"
+          " from gateway.hosted_room_policy_checkpoint import HostedRoomPolicyCheckpoint\n HostedRoomPolicyCheckpoint(db)\n"
+          "elif kind == 'shared':\n"
+          " from gateway import hosted_rooms\n hosted_rooms._connect(db).close()\n"
+          " from gateway.hosted_rooms_gateway_import import _fenced_ids, handoff_gateway_id\n"
+          " _fenced_ids(db, handoff_gateway_id())\n"
+          "elif kind == 'executions':\n"
+          " from cron import executions\n executions._connect().close()\n"
+          )
+    root=Path(root);path=Path(path)
+    manifest=json.loads((root/'manifest.json').read_text())
+    python=root/manifest['runtime']['storePython'];site=root/manifest['runtime']['sitePackages']
+    target_home=path.parents[1] if kind=='executions' else path.parent
+    key=assert_no_payload_install_state(root,[hermes.HOME,target_home])
+    bootstrap=("import site,sys; site.addsitedir(sys.argv.pop(1)); "
+               "sys.path.insert(0,sys.argv.pop(1)); exec(sys.argv.pop(1))")
+    with tempfile.TemporaryDirectory(prefix='hermes-receipt-schema-home-') as private_home:
+        env={'HOME':private_home,'HERMES_HOME':str(target_home),
+             'PATH':os.environ.get('PATH','/usr/bin:/bin'),'LANG':'C.UTF-8','LC_ALL':'C.UTF-8'}
+        subprocess.run([str(python),'-I','-S','-c',bootstrap,str(site),str(root),code,kind,str(path)],
+                       cwd=root,env=env,stdin=subprocess.DEVNULL,check=True,capture_output=True,timeout=180)
+    assert_no_payload_install_state(root,[hermes.HOME,target_home],key)
+
+
+@contextmanager
+def verified_sqlite_archive(path,expected_identity):
+    """Hold and hash the exact pinned archive inode used for schema replay."""
+    path=Path(path)
+    try:entry=path.lstat()
+    except OSError as error:raise ValueError('legacy SQLite archive changed before schema replay') from error
+    validate_identity(expected_identity,private=True)
+    fields=lambda value:{'device':value.st_dev,'inode':value.st_ino,'size':value.st_size,
+                         'mode':value.st_mode,'uid':value.st_uid,'gid':value.st_gid,
+                         'mtime_ns':value.st_mtime_ns,'ctime_ns':value.st_ctime_ns}
+    expected_stat={key:value for key,value in expected_identity.items() if key!='sha256'}
+    if (not stat.S_ISREG(entry.st_mode) or stat.S_IMODE(entry.st_mode)&0o077
+            or fields(entry)!=expected_stat):
+        raise ValueError('legacy SQLite archive must remain a private regular file')
+    descriptor=os.open(path,os.O_RDONLY|getattr(os,'O_NOFOLLOW',0))
+    stream=None
+    try:
+        opened=os.fstat(descriptor)
+        if fields(opened)!=expected_stat:
+            raise ValueError('legacy SQLite archive changed while opening for schema replay')
+        digest=hashlib.sha256()
+        while True:
+            chunk=os.read(descriptor,1024*1024)
+            if not chunk:break
+            digest.update(chunk)
+        if digest.hexdigest()!=expected_identity['sha256']:
+            raise ValueError('legacy SQLite archive hash changed before schema replay')
+        os.lseek(descriptor,0,os.SEEK_SET);stream=os.fdopen(descriptor,'rb',closefd=True);descriptor=-1
+        with zipfile.ZipFile(stream) as archive:yield archive
+        after_fd=os.fstat(stream.fileno());after=path.lstat()
+        if fields(after_fd)!=expected_stat or fields(after)!=expected_stat:
+            raise ValueError('legacy SQLite archive changed during schema replay')
+    finally:
+        if stream is not None:stream.close()
+        if descriptor>=0:os.close(descriptor)
+
+
+def prove_official_schema_drift(expected,live_schemas,generation,archive_path,archive_identity):
+    """Prove each receipt drift by replaying the sealed initializer on its pinned old copy."""
+    drift={path for path,schema in expected.items() if live_schemas[path]!=schema}
+    if not drift:return
+    if generation is None or archive_path is None or archive_identity is None:
+        raise ValueError('live schemas drifted from the pending receipt')
+    relative_drift={Path(path).relative_to(hermes.HOME).as_posix() for path in drift}
+    if relative_drift!=INCIDENT_SCHEMA_DRIFT_PATHS:
+        raise ValueError('live schema drift is not the exact reviewed incident inventory')
+    with verified_sqlite_archive(archive_path,archive_identity) as archive,tempfile.TemporaryDirectory(
+            prefix='hermes-receipt-schema-') as folder:
+        infos=archive.infolist();names=[info.filename for info in infos]
+        if (len(names)!=len(set(names)) or archive.testzip() is not None
+                or any(Path(name).is_absolute() or '..' in Path(name).parts for name in names)):
+            raise ValueError('legacy SQLite archive members are unsafe')
+        by_name={info.filename:info for info in infos}
+        for receipt_path in sorted(drift):
+            relative=Path(receipt_path).relative_to(hermes.HOME)
+            member=relative.as_posix();info=by_name.get(member)
+            if info is None or info.is_dir():
+                raise ValueError('receipt-managed database is missing from legacy SQLite archive')
+            copy=Path(folder)/relative;copy.parent.mkdir(parents=True,exist_ok=True)
+            with archive.open(info) as source,copy.open('xb') as destination:
+                shutil.copyfileobj(source,destination)
+            copy.chmod(0o600)
+            if common.db_schema(copy)!=expected[receipt_path]:
+                raise ValueError('legacy SQLite archive schema differs from pending receipt')
+            official_initialize_receipt_copy(generation,receipt_path,copy)
+            if common.db_schema(copy)!=live_schemas[receipt_path]:
+                raise ValueError('live schema drift differs from official candidate initializer output')
+
+
+def reconcile_schema_inventory(pending_schemas,live_schemas,generation=None,archive_path=None,
+                               archive_identity=None):
+    """Bind retained stores to the receipt while admitting proven/new managed stores."""
+    expected=managed_receipt_schemas(pending_schemas)
+    if (not isinstance(live_schemas,dict)
+            or any(not isinstance(path,str) or not isinstance(schema,str)
+                   or not hermes.managed_database(Path(path))
+                   for path,schema in live_schemas.items())):
+        raise ValueError('live managed schema inventory is invalid')
+    if not set(expected).issubset(live_schemas):
+        raise ValueError('pending managed schema inventory is missing from live inventory')
+    prove_official_schema_drift(expected,live_schemas,generation,archive_path,archive_identity)
+    # New direct Hermes/profile stores may legitimately have appeared since the
+    # retained incident marker. They are integrity-checked by live_schemas() and
+    # become part of the durable exact post-reconciliation receipt.
+    return dict(live_schemas)
+
+
+def validate_cron_ledger_inventory(dbs):
+    expected=set(dbs.values())
+    actual={path for path in hermes.databases()
+            if path.relative_to(hermes.HOME).parts[-2:]==('cron','executions.db')}
+    missing={path for path in actual
+             if 'table:cron_incidents' not in bound_ledger_snapshot(path,False)[1]['objects']}
+    if missing!=expected:raise ValueError('unexpected cron incident migration inventory')
+
+
+def validate_schema_delta(before,after,require_empty=False):
     if set(before['objects'])-set(after['objects']):raise ValueError('cron migration removed schema objects')
     additions=set(after['objects'])-set(before['objects'])
     if additions!=ALLOWED_ADDITIONS:raise ValueError('cron migration schema delta is not the reviewed incident migration')
@@ -204,12 +495,18 @@ def validate_schema_delta(before,after):
         raise ValueError('cron migration changed an existing schema object')
     if any(after['counts'].get(name)!=count for name,count in before['counts'].items()):
         raise ValueError('cron migration changed existing row counts')
-    if after['incidents']!=0:raise ValueError('cron incidents must be empty after initialization')
+    if require_empty and after['incidents']!=0:
+        raise ValueError('cron incidents must be empty after initialization')
     for key in ALLOWED_ADDITIONS:
         table,sql=after['objects'][key]
         if table!='cron_incidents':raise ValueError('cron incident index targets unexpected table')
         if key.startswith('index:sqlite_autoindex_') and sql is not None:
             raise ValueError('unexpected SQLite autoindex definition')
+    emitted=(after['objects']['table:cron_incidents'][1],
+             after['objects']['index:idx_cron_incidents_job'][1],
+             after['objects']['index:idx_cron_incidents_state'][1])
+    if emitted!=INCIDENT_MIGRATION_SQL:
+        raise ValueError('cron migration SQL differs from the sealed official initializer')
 
 
 def validate_spec(spec):
@@ -897,27 +1194,16 @@ def preflight(spec):
     validate_preflight_unit_states(units)
     if units[DEPLOY_TIMER]['active_state']!='inactive' or units[DEPLOY_TIMER]['unit_file_state'] not in {'enabled','enabled-runtime'}:
         raise ValueError('deployment timer is not the expected paused enabled timer')
-    dbs=expected_databases();before={};content_before={}
-    missing=[]
-    ledger_candidates=[hermes.HOME/'cron/executions.db',
-                       *sorted(hermes.HOME.glob('profiles/*/cron/executions.db'))]
-    for path in ledger_candidates:
-        if path.is_file() and not path.is_symlink():
-            if 'table:cron_incidents' not in db_inventory(path)['objects']:missing.append(path)
-    if set(missing)!=set(dbs.values()):raise ValueError('unexpected cron incident migration inventory')
+    dbs=expected_databases();before={};content_before={};database_identities={}
+    validate_cron_ledger_inventory(dbs)
     for profile,path in dbs.items():
-        if path.is_symlink() or not path.is_file():raise ValueError('expected cron database is not a regular file')
-        before[profile]=db_inventory(path)
+        binding,inventory,content=bound_ledger_snapshot(path)
+        database_identities[profile]=binding;before[profile]=inventory
         if before[profile]['incidents'] is not None:raise ValueError('expected cron migration is already present')
-        content_before[profile]=db_content_digest(path,before[profile]['counts'])
-    live=hermes.live_schemas();expected_schemas=pending.get('schemas')
-    if not isinstance(expected_schemas,dict) or set(live)!=set(expected_schemas):
-        raise ValueError('pending schema inventory differs from live inventory')
-    if live!=expected_schemas:raise ValueError('live schemas drifted from the pending receipt')
-    reconciled_schemas=dict(expected_schemas)
+        content_before[profile]=content
     if hermes.file_identity(candidate)!=source_candidate_identity:
         raise ValueError('candidate changed during initializer preflight')
-    # Publication and archive capacity are deterministic gates before journaling.
+    # Installation rollback slots and archive capacity are deterministic gates before journaling.
     hermes.preflight_publication_capacity(False)
     archive=hermes.BASE/ARCHIVE
     try:archive_mode=archive.lstat().st_mode
@@ -956,15 +1242,28 @@ def preflight(spec):
     generation,generation_digest_value,candidate_identity,shim_identity,dependency=prepare_runtime_generation(root)
     if hermes.file_identity(candidate)!=source_candidate_identity:
         raise ValueError('candidate changed while creating protected runtime generation')
+    # Receipt drift is admitted only after the immutable old snapshot has been
+    # replayed through this exact sealed candidate generation. No live DB is opened writable.
+    live=hermes.live_schemas()
+    reconciled_schemas=reconcile_schema_inventory(
+        pending.get('schemas'),live,generation,Path(spec['backup'])/'sqlite-backup.zip',
+        archive_identity)
     # Final preflight gate: execute only the sealed generation against copies.
     with tempfile.TemporaryDirectory(prefix='hermes-reconcile-canary-') as folder:
         for profile,path in dbs.items():
             copy=Path(folder)/profile/'cron/executions.db';copy.parent.mkdir(parents=True)
-            with closing(sqlite3.connect(f'file:{path}?mode=ro',uri=True)) as source:
+            with hermes.pinned_database(path) as opened,closing(
+                    sqlite3.connect(hermes.sqlite_read_uri(opened),uri=True)) as source:
+                hermes.adopt_sqlite_reader_unit(opened,source)
                 with closing(sqlite3.connect(copy)) as destination:source.backup(destination)
+                if hermes._file_identity_fd(opened.fd)!=opened.entry:
+                    raise ValueError('cron ledger changed during initializer preflight')
+                hermes.assert_sqlite_unit(opened,label='cron ledger initializer preflight')
             official_initialize(generation,copy)
-            migrated=db_inventory(copy);validate_schema_delta(before[profile],migrated)
+            migrated=db_inventory(copy);validate_schema_delta(before[profile],migrated,require_empty=True)
             reconciled_schemas[str(path)]=common.db_schema(copy)
+    if hermes.live_schemas()!=live:
+        raise ValueError('live schemas changed during initializer preflight')
     validate_runtime_generation(generation,generation_digest_value)
     return {'schema':1,'spec':spec,'candidate_root':str(root),
             'source_candidate_identity':source_candidate_identity,
@@ -975,6 +1274,8 @@ def preflight(spec):
             'pending_identity':pending_identity,'intervention_identity':intervention_identity,
             'sqlite_archive_identity':archive_identity,'backup_sources':backup_sources,
             'database_before':before,'database_content_before':content_before,
+            'database_identities':database_identities,
+            'database_migrations':{profile:None for profile in EXPECTED_PROFILES},
             'reconciled_schemas':reconciled_schemas,
             'installed_before':installed,'config_hashes':hermes.config_fingerprints(),
             'telegram_adapters':adapter_names,'gateway_pid':pid,'archive_plan':plans,
@@ -994,10 +1295,101 @@ def official_initialize(root,path):
                    "sys.path.insert(0,sys.argv.pop(1)); "+code)
         env={'HOME':private_home,'HERMES_HOME':str(target_home),
              'PATH':os.environ.get('PATH','/usr/bin:/bin'),'LANG':'C.UTF-8','LC_ALL':'C.UTF-8'}
+        inherited=tuple({int(match) for match in re.findall(r'/proc/self/fd/(\d+)',str(path))})
         subprocess.run([str(python),'-I','-S','-c',bootstrap,str(site),str(root)],cwd=root,
-                       env=env,stdin=subprocess.DEVNULL,check=True,capture_output=True,timeout=180)
+                       env=env,stdin=subprocess.DEVNULL,check=True,capture_output=True,timeout=180,
+                       pass_fds=inherited)
         assert_no_payload_install_state(root,[hermes.HOME,target_home],key)
 
+
+def _same_main_inode(actual,expected):
+    return all(actual[key]==expected[key] for key in ('device','inode','uid','gid'))
+
+
+def _migration_state(db,before,content_before):
+    """Classify one transaction snapshot as exact old, exact migrated, or foreign."""
+    inventory=_db_inventory_connection(db)
+    content=_db_content_digest_connection(db,before['counts'])
+    if inventory==before and content==content_before:return 'old'
+    try:validate_schema_delta(before,inventory,require_empty=True)
+    except ValueError:return 'foreign'
+    return 'migrated' if content==content_before else 'foreign'
+
+
+def migration_test_hook(stage,path):
+    """Crash/race injection point used only by focused regression tests."""
+
+
+def _connection_main_receipt(db):
+    """Best-effort bind SQLite's reported main filename to its expected inode."""
+    rows=[row for row in db.execute('PRAGMA database_list') if row[1]=='main']
+    if len(rows)!=1 or not rows[0][2]:
+        raise ValueError('cron ledger connection main database is unavailable')
+    value=os.stat(rows[0][2])
+    return {'device':value.st_dev,'inode':value.st_ino,'mode':value.st_mode,
+            'uid':value.st_uid,'gid':value.st_gid}
+
+
+def migrate_ledger_transactionally(root,path,expected,before,content_before,tx=None,profile=None):
+    """Apply only the reviewed DDL to the already-bound live SQLite inode.
+
+    SQLite owns its main/WAL/SHM commit protocol.  Recovery classifies the exact
+    old and exact migrated logical states; no candidate pathname is ever built,
+    exchanged, renamed, or published.
+    """
+    if tx is None or profile is None:
+        raise ValueError('cron ledger migration requires durable transaction state')
+    migration=tx['database_migrations'][profile]
+    if migration is None:
+        migration={'state':'intent'}
+        tx['database_migrations'][profile]=migration
+        persist(tx)
+    if (not isinstance(migration,dict) or migration.get('state') not in {'intent','committed'}
+            or (migration['state']=='intent' and set(migration)!={'state'})
+            or (migration['state']=='committed' and set(migration)!={'state','main'})):
+        raise ValueError('cron ledger migration receipt is invalid')
+    with hermes.pinned_database(path,writable=True) as opened:
+        if opened.ancestors!=expected['ancestors'] or not _same_main_inode(opened.entry,expected['entry']):
+            raise ValueError('cron ledger path identity changed before transaction')
+        uri=f'file:{opened.sqlite_path}?mode=rw'
+        migration_test_hook('before-connect',path)
+        with closing(sqlite3.connect(uri,uri=True,isolation_level=None)) as db:
+            db.execute('PRAGMA synchronous=FULL')
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                migration_test_hook('after-begin',path)
+                current=ledger_binding(path);expected_main=main_inode_receipt(expected['entry'])
+                if (current['ancestors']!=expected['ancestors']
+                        or main_inode_receipt(current['entry'])!=expected_main
+                        or _connection_main_receipt(db)!=expected_main):
+                    raise ValueError('cron ledger path identity changed after connect')
+                state=_migration_state(db,before,content_before)
+                if state=='foreign':
+                    raise ValueError('cron ledger is neither exact old nor exact migrated state')
+                if migration['state']=='committed' and state!='migrated':
+                    raise ValueError('committed cron ledger migration receipt does not match live state')
+                if state=='old':
+                    if migration['state']!='intent':
+                        raise ValueError('cron ledger migration state regressed after commit')
+                    for statement in INCIDENT_MIGRATION_SQL:db.execute(statement)
+                    validate_schema_delta(before,_db_inventory_connection(db),require_empty=True)
+                    if _db_content_digest_connection(db,before['counts'])!=content_before:
+                        raise ValueError('existing cron database contents changed during migration')
+                    migration_test_hook('before-commit',path)
+                db.execute('COMMIT')
+                if state=='old':
+                    migration_test_hook('after-commit-before-persist',path)
+            except BaseException:
+                if db.in_transaction:db.execute('ROLLBACK')
+                raise
+            if _migration_state(db,before,content_before)!='migrated':
+                raise ValueError('cron ledger post-commit verification failed')
+        current=hermes.pinned_database_binding(path)
+        if (current['ancestors']!=expected['ancestors']
+                or not _same_main_inode(current['entry'],expected['entry'])):
+            raise ValueError('cron ledger live inode changed during transaction')
+    migration={'state':'committed','main':main_inode_receipt(current['entry'])}
+    tx['database_migrations'][profile]=migration;persist(tx)
 
 def persist(tx,phase=None):
     if phase is not None:tx['phase']=phase
@@ -1172,8 +1564,13 @@ def verify_final(tx,root,timer_started=False,require_fence=False):
     if hermes.live_schemas()!=tx['reconciled_schemas']:
         raise ValueError('live schema receipt mismatch')
     for profile,path in expected_databases().items():
-        validate_schema_delta(tx['database_before'][profile],db_inventory(path))
-        if db_content_digest(path,tx['database_before'][profile]['counts'])!=tx['database_content_before'][profile]:
+        before=tx['database_before'][profile]
+        binding,inventory,content=bound_ledger_snapshot(
+            path,content_tables=before['counts'])
+        verify_committed_ledger_snapshot(binding,tx['database_identities'][profile],
+                                         tx['database_migrations'][profile])
+        validate_schema_delta(before,inventory,require_empty=False)
+        if content!=tx['database_content_before'][profile]:
             raise ValueError('existing cron database contents changed during migration')
     if require_fence:verify_archived_fence(tx)
 
@@ -1199,6 +1596,14 @@ def validate_identity(value,private=False):
         raise ValueError('invalid file identity fields')
     if not stat.S_ISREG(value['mode']) or (private and stat.S_IMODE(value['mode'])&0o077):
         raise ValueError('invalid file identity mode')
+
+
+def validate_sqlite_unit(value,private=False):
+    if not isinstance(value,dict) or set(value)!={'main','wal','shm'}:
+        raise ValueError('invalid SQLite unit identity')
+    validate_identity(value['main'],private=private)
+    for name in ['wal','shm']:
+        if value[name] is not None:validate_identity(value[name],private=private)
 
 
 def validate_transaction_structure(tx,completion=False):
@@ -1246,6 +1651,53 @@ def validate_transaction_structure(tx,completion=False):
             or any(not isinstance(value,str) or not re.fullmatch('[0-9a-f]{64}',value)
                    for value in content.values())):
         raise ValueError('reconciliation database content receipt mismatch')
+    identities=tx.get('database_identities')
+    if not isinstance(identities,dict) or set(identities)!=set(EXPECTED_PROFILES):
+        raise ValueError('reconciliation database path identity mismatch')
+    for profile,binding in identities.items():
+        if (not isinstance(binding,dict) or set(binding)!={'ancestors','entry','unit'}
+                or not isinstance(binding['ancestors'],list)):
+            raise ValueError('reconciliation database path identity is invalid')
+        database=Path(hermes.HOME)/'profiles'/profile/'cron/executions.db'
+        relative=database.relative_to(hermes.HOME)
+        expected_paths=[Path(hermes.HOME),*(Path(hermes.HOME).joinpath(*relative.parts[:depth])
+                                             for depth in range(1,len(relative.parts)))]
+        if [ancestor.get('path') for ancestor in binding['ancestors']]!=list(map(str,expected_paths)):
+            raise ValueError('reconciliation database canonical ancestor path mismatch')
+        validate_identity(binding['entry'],private=True)
+        validate_sqlite_unit(binding['unit'],private=True)
+        if binding['unit']['main']!=binding['entry']:
+            raise ValueError('reconciliation database SQLite unit mismatch')
+        for ancestor in binding['ancestors']:
+            if (not isinstance(ancestor,dict)
+                    or set(ancestor)!={'path','device','inode','mode','uid','gid'}
+                    or not isinstance(ancestor['path'],str)
+                    or any(type(ancestor[key]) is not int
+                           for key in {'device','inode','mode','uid','gid'})
+                    or not stat.S_ISDIR(ancestor['mode'])):
+                raise ValueError('reconciliation database path identity is invalid')
+    migrations=tx.get('database_migrations')
+    if not isinstance(migrations,dict) or set(migrations)!=set(EXPECTED_PROFILES):
+        raise ValueError('reconciliation database migration inventory mismatch')
+    for profile,value in migrations.items():
+        if value is None:
+            if profile in tx.get('migrated_profiles',[]):
+                raise ValueError('reconciliation migrated profile transaction is incomplete')
+            if PHASES.index(phase)>=PHASES.index('migrated'):
+                raise ValueError('reconciliation database migration receipt is incomplete')
+            continue
+        if (not isinstance(value,dict) or value.get('state') not in {'intent','committed'}
+                or (value['state']=='intent' and set(value)!={'state'})
+                or (value['state']=='committed' and set(value)!={'state','main'})):
+            raise ValueError('reconciliation database migration state is invalid')
+        if value['state']=='committed':validate_main_inode_receipt(value['main'])
+        if (value['state']=='committed'
+                and value['main']!=main_inode_receipt(identities[profile]['entry'])):
+            raise ValueError('reconciliation database committed inode receipt mismatch')
+        if profile in tx.get('migrated_profiles',[]) and value['state']!='committed':
+            raise ValueError('reconciliation migrated profile transaction is incomplete')
+        if PHASES.index(phase)>=PHASES.index('migrated') and value['state']!='committed':
+            raise ValueError('reconciliation database migration receipt is incomplete')
     for inventory in inventories.values():
         if (not isinstance(inventory,dict) or set(inventory)!={'objects','counts','incidents'}
                 or not isinstance(inventory['objects'],dict) or not isinstance(inventory['counts'],dict)
@@ -1364,6 +1816,15 @@ def validated_completion_receipt():
         if (not isinstance(content,dict) or set(content)!=set(EXPECTED_PROFILES)
                 or any(not isinstance(value,str) or not re.fullmatch('[0-9a-f]{64}',value)
                        for value in content.values())):raise ValueError
+        identities=receipt.get('database_identities')
+        if (not isinstance(identities,dict) or set(identities)!=set(EXPECTED_PROFILES)
+                or any(not isinstance(value,dict) or set(value)!={'ancestors','entry','unit'}
+                       for value in identities.values())):raise ValueError
+        migrations=receipt.get('database_migrations')
+        if (not isinstance(migrations,dict) or set(migrations)!=set(EXPECTED_PROFILES)
+                or any(not isinstance(value,dict) or value.get('state')!='committed'
+                       or set(value)!={'state','main'} for value in migrations.values())):raise ValueError
+        for value in migrations.values():validate_main_inode_receipt(value['main'])
         if not isinstance(receipt.get('reconciled_schemas'),dict):raise ValueError
         if set(receipt.get('installed_before',{}))!=hermes.expected_installation_paths():raise ValueError
         if (not isinstance(receipt.get('config_hashes'),dict)
@@ -1528,6 +1989,8 @@ def reconcile(spec=None):
         if spec is None:raise ValueError('reconciliation arguments required')
         tx=preflight(spec)  # no live path/service write before this succeeds
         persist(tx)
+        # Re-read and validate the exact serialized transaction before any stop.
+        tx=load_resume_journal(journal)
     root,candidate=verify_candidate(tx)
     phase=tx['phase']
     if phase=='prepared':
@@ -1540,20 +2003,27 @@ def reconcile(spec=None):
         enforce_offline(tx)
         if phase=='stopped':persist(tx,'migrating')
         for profile,path in expected_databases().items():
+            migration=tx['database_migrations'][profile]
+            if profile in tx['migrated_profiles'] or (isinstance(migration,dict)
+                                                       and migration.get('state')=='committed'):
+                verify_committed_ledger_binding(path,tx['database_identities'][profile],migration)
+            else:
+                verify_ledger_binding(path,tx['database_identities'][profile],entry=migration is None)
             if db_content_digest(path,tx['database_before'][profile]['counts'])!=tx['database_content_before'][profile]:
                 raise ValueError('existing cron database contents changed before migration')
-            if profile in tx['migrated_profiles']:continue
             current=db_inventory(path)
-            if current!=tx['database_before'][profile]:
-                # A crash may occur after the official commit but before journal.
-                validate_schema_delta(tx['database_before'][profile],current)
-            else:
-                enforce_offline(tx)
-                verify_candidate(tx)
-                official_initialize(root,path)
-                validate_schema_delta(tx['database_before'][profile],db_inventory(path))
-                if db_content_digest(path,tx['database_before'][profile]['counts'])!=tx['database_content_before'][profile]:
-                    raise ValueError('existing cron database contents changed during migration')
+            if profile in tx['migrated_profiles']:
+                if migration.get('state')!='committed':
+                    raise ValueError('migrated cron ledger lacks committed transaction receipt')
+                validate_schema_delta(tx['database_before'][profile],current,require_empty=True)
+                continue
+            if migration is None and current!=tx['database_before'][profile]:
+                # A migrated state without durable intent is never accepted.
+                raise ValueError('cron ledger changed without transaction intent')
+            enforce_offline(tx);verify_candidate(tx)
+            migrate_ledger_transactionally(root,path,tx['database_identities'][profile],
+                                           tx['database_before'][profile],
+                                           tx['database_content_before'][profile],tx,profile)
             tx['migrated_profiles'].append(profile);persist(tx)
         persist(tx,'migrated');phase='migrated'
     if phase in {'migrated','aligning'}:
@@ -1601,7 +2071,8 @@ def reconcile(spec=None):
             raise ValueError('post-restart schema receipt mismatch')
         persist(tx,'verified');phase='verified'
     if phase in {'verified','archiving'}:
-        if phase=='verified':persist(tx,'archiving')
+        if phase=='verified':
+            persist(tx,'archiving')
         # Re-run the complete gate immediately before logically clearing the fence.
         for kind in ['pending','intervention']:
             if kind not in tx['archived']:

@@ -1,4 +1,4 @@
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 import datetime as dt
 import hashlib
 import json
@@ -11,6 +11,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, patch
+import zipfile
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'scripts/maintenance'))
 import executor as common
@@ -28,9 +29,7 @@ def ledger(path):
 
 def migrate(path):
     with closing(sqlite3.connect(path)) as db,db:
-        db.execute('CREATE TABLE cron_incidents (id TEXT PRIMARY KEY, job_id TEXT, state TEXT)')
-        db.execute('CREATE INDEX idx_cron_incidents_job ON cron_incidents(job_id)')
-        db.execute('CREATE INDEX idx_cron_incidents_state ON cron_incidents(state)')
+        for statement in reconcile.INCIDENT_MIGRATION_SQL:db.execute(statement)
 
 
 class PartialCutoverReconcileTests(unittest.TestCase):
@@ -67,6 +66,17 @@ class PartialCutoverReconcileTests(unittest.TestCase):
                          'destination':str(destination),'marker_identity':identity,
                          'tombstone_sha256':hashlib.sha256(data).hexdigest()}
         def identified(digest):return dict(identity,sha256=digest)
+        directory_identity={'path':str(base),'device':1,'inode':1,
+                            'mode':0o40700,'uid':os.getuid(),'gid':os.getgid()}
+        database_identities={}
+        for name,path in reconcile.expected_databases().items():
+            relative=path.relative_to(hermes.HOME)
+            paths=[Path(hermes.HOME),*(Path(hermes.HOME).joinpath(*relative.parts[:depth])
+                                      for depth in range(1,len(relative.parts)))]
+            database_identities[name]={'ancestors':[dict(directory_identity,path=str(item))
+                                                    for item in paths],
+                                       'entry':identity,
+                                       'unit':{'main':identity,'wal':None,'shm':None}}
         for kind in ['pending','intervention']:
             plans[kind]['marker_identity']=identified(spec[kind+'_sha256'])
         request={'schema':1,'component':'hermes','candidate_sha':spec['candidate_sha'],
@@ -97,6 +107,8 @@ class PartialCutoverReconcileTests(unittest.TestCase):
                     'install_stamp_identity':identified(reconcile.INCIDENT_INSTALL_STAMP_SHA256),
                     'payload_environment_digest':'8'*64,'payload_python_digest':'9'*64,
                     'manifest_sha256':'a'*64}
+        main={key:identity[key] for key in ('device','inode','mode','uid','gid')}
+        migrations={name:{'state':'committed','main':main} for name in reconcile.EXPECTED_PROFILES}
         return {'schema':1,'spec':spec,
                 'candidate_root':reconcile.INCIDENT_CANDIDATE_ROOT,
                 'source_candidate_identity':identity,
@@ -113,6 +125,8 @@ class PartialCutoverReconcileTests(unittest.TestCase):
                 'backup_sources':backup_sources,
                 'database_before':inventories,
                 'database_content_before':{name:'b'*64 for name in reconcile.EXPECTED_PROFILES},
+                'database_identities':database_identities,
+                'database_migrations':migrations,
                 'reconciled_schemas':{},
                 'installed_before':installed,'config_hashes':{},
                 'telegram_adapters':['telegram'],'gateway_pid':123,'archive_plan':plans,'units':units,
@@ -133,6 +147,8 @@ class PartialCutoverReconcileTests(unittest.TestCase):
                                  if rank>=reconcile.PHASES.index('migrated') else [])
         tx['aligned']=(['launcher','gateway','dashboard'] if rank>=reconcile.PHASES.index('aligned') else [])
         tx['archived']=(['pending','intervention'] if rank>=reconcile.PHASES.index('archived') else [])
+        if rank<reconcile.PHASES.index('migrated'):
+            tx['database_migrations']={name:None for name in reconcile.EXPECTED_PROFILES}
         return tx
 
     def test_only_reviewed_incident_schema_delta_and_empty_table_are_accepted(self):
@@ -141,9 +157,10 @@ class PartialCutoverReconcileTests(unittest.TestCase):
             after=reconcile.db_inventory(db);reconcile.validate_schema_delta(before,after)
             self.assertEqual(after['counts']['executions'],1)
             with closing(sqlite3.connect(db)) as connection,connection:
-                connection.execute("INSERT INTO cron_incidents VALUES('x','job','open')")
+                connection.execute("INSERT INTO cron_incidents(id,job_id,error_sig,state,first_seen_at,last_seen_at,error) VALUES('x','job','sig','detected','now','now','error')")
             with self.assertRaisesRegex(ValueError,'empty'):
-                reconcile.validate_schema_delta(before,reconcile.db_inventory(db))
+                reconcile.validate_schema_delta(before,reconcile.db_inventory(db),require_empty=True)
+            reconcile.validate_schema_delta(before,reconcile.db_inventory(db),require_empty=False)
 
     def test_extra_schema_change_or_row_change_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -165,6 +182,333 @@ class PartialCutoverReconcileTests(unittest.TestCase):
             with closing(sqlite3.connect(db)) as connection,connection:
                 connection.execute("UPDATE executions SET state='mutated' WHERE id='one'")
             self.assertNotEqual(digest,reconcile.db_content_digest(db,before['counts']))
+
+    def test_pending_schema_inventory_is_filtered_to_managed_receipt_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp)/'home';home.mkdir()
+            managed=home/'profiles/live/cron/executions.db'
+            cache=home/'profiles/live/browser/Default/cache.db'
+            pending={str(managed):'managed-schema',str(cache):'cache-schema'}
+            with patch.object(hermes,'HOME',home):
+                self.assertEqual(reconcile.managed_receipt_schemas(pending),
+                                 {str(managed):'managed-schema'})
+            with self.assertRaisesRegex(ValueError,'pending schema inventory'):
+                reconcile.managed_receipt_schemas([])
+
+    def test_new_managed_databases_are_integrity_checked_and_added_to_reconciled_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp)/'home';home.mkdir()
+            retained=home/'profiles/live/state.db'
+            added_root=home/'projects.db'
+            added_profile=home/'profiles/new/projects.db'
+            cache=home/'profiles/live/browser/Default/cache.db'
+            for path in [retained,added_root,added_profile,cache]:
+                path.parent.mkdir(parents=True,exist_ok=True)
+                with closing(sqlite3.connect(path)) as connection,connection:
+                    connection.execute('CREATE TABLE stable(id INTEGER)')
+            with patch.object(hermes,'HOME',home):
+                live=hermes.live_schemas()
+                pending={str(retained):live[str(retained)],str(cache):'legacy-cache-schema'}
+                self.assertEqual(reconcile.reconcile_schema_inventory(pending,live),live)
+                self.assertEqual(set(live),{str(retained),str(added_root),str(added_profile)})
+
+    def test_retained_managed_database_must_still_exist_with_receipted_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp)/'home';home.mkdir()
+            retained=home/'state.db';added=home/'projects.db'
+            for path in [retained,added]:
+                with closing(sqlite3.connect(path)) as connection,connection:
+                    connection.execute('CREATE TABLE stable(id INTEGER)')
+            with patch.object(hermes,'HOME',home):
+                live=hermes.live_schemas();pending={str(retained):live[str(retained)]}
+                with self.assertRaisesRegex(ValueError,'missing from live'):
+                    reconcile.reconcile_schema_inventory(pending,{str(added):live[str(added)]})
+                changed=dict(live);changed[str(retained)]='drifted-schema'
+                with self.assertRaisesRegex(ValueError,'drifted from the pending receipt'):
+                    reconcile.reconcile_schema_inventory(pending,changed)
+
+    def test_receipt_schema_drift_equal_to_sealed_official_initializer_is_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);home=base/'home';home.mkdir();old=base/'old.db';live=home/'state.db'
+            for path in [old,live]:
+                with closing(sqlite3.connect(path)) as connection,connection:
+                    connection.execute('CREATE TABLE stable(id INTEGER)')
+            with closing(sqlite3.connect(live)) as connection,connection:
+                connection.execute('CREATE TABLE official_v0226(value TEXT)')
+            archive=base/'sqlite-backup.zip'
+            with zipfile.ZipFile(archive,'w') as bundle:bundle.write(old,'state.db')
+            archive.chmod(0o600)
+            pending={str(live):common.db_schema(old)};current={str(live):common.db_schema(live)}
+            def initialize(_generation,_receipt_path,copy):
+                with closing(sqlite3.connect(copy)) as connection,connection:
+                    connection.execute('CREATE TABLE official_v0226(value TEXT)')
+            with patch.object(hermes,'HOME',home), \
+                 patch.object(reconcile,'INCIDENT_SCHEMA_DRIFT_PATHS',frozenset({'state.db'})), \
+                 patch.object(reconcile,'official_initialize_receipt_copy',side_effect=initialize) as official:
+                self.assertEqual(reconcile.reconcile_schema_inventory(
+                    pending,current,base/'sealed-generation',archive,hermes.file_identity(archive)),current)
+            official.assert_called_once()
+
+    def test_receipt_schema_drift_different_from_sealed_official_initializer_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);home=base/'home';home.mkdir();old=base/'old.db';live=home/'state.db'
+            for path in [old,live]:
+                with closing(sqlite3.connect(path)) as connection,connection:
+                    connection.execute('CREATE TABLE stable(id INTEGER)')
+            with closing(sqlite3.connect(live)) as connection,connection:
+                connection.execute('CREATE TABLE arbitrary_drift(value TEXT)')
+            archive=base/'sqlite-backup.zip'
+            with zipfile.ZipFile(archive,'w') as bundle:bundle.write(old,'state.db')
+            archive.chmod(0o600)
+            pending={str(live):common.db_schema(old)};current={str(live):common.db_schema(live)}
+            def initialize(_generation,_receipt_path,copy):
+                with closing(sqlite3.connect(copy)) as connection,connection:
+                    connection.execute('CREATE TABLE official_v0226(value TEXT)')
+            with patch.object(hermes,'HOME',home), \
+                 patch.object(reconcile,'INCIDENT_SCHEMA_DRIFT_PATHS',frozenset({'state.db'})), \
+                 patch.object(reconcile,'official_initialize_receipt_copy',side_effect=initialize), \
+                 self.assertRaisesRegex(ValueError,'differs from official candidate initializer output'):
+                reconcile.reconcile_schema_inventory(
+                    pending,current,base/'sealed-generation',archive,hermes.file_identity(archive))
+
+    def test_schema_replay_rejects_same_content_archive_inode_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);archive=base/'sqlite-backup.zip'
+            with zipfile.ZipFile(archive,'w') as bundle:bundle.writestr('state.db',b'content')
+            archive.chmod(0o600);identity=hermes.file_identity(archive)
+            replacement=base/'replacement.zip';replacement.write_bytes(archive.read_bytes());replacement.chmod(0o600)
+            replacement.replace(archive)
+            with self.assertRaisesRegex(ValueError,'private regular file'):
+                with reconcile.verified_sqlite_archive(archive,identity):pass
+
+    def test_cron_inventory_requires_exact_expected_profile_ledgers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp)/'home';expected=home/'profiles/expected/cron/executions.db';ledger(expected)
+            with patch.object(hermes,'HOME',home):
+                reconcile.validate_cron_ledger_inventory({'expected':expected})
+                extra=home/'profiles/extra/cron/executions.db';ledger(extra);migrate(extra)
+                reconcile.validate_cron_ledger_inventory({'expected':expected})
+                unexpected=home/'profiles/unexpected/cron/executions.db';ledger(unexpected)
+                with self.assertRaisesRegex(ValueError,'unexpected cron incident migration inventory'):
+                    reconcile.validate_cron_ledger_inventory({'expected':expected})
+
+    def test_cron_inventory_and_binding_reject_symlinked_ledger_ancestors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);home=base/'home';foreign=base/'foreign';foreign.mkdir()
+            ledger(foreign/'executions.db')
+            profile=home/'profiles/expected';profile.mkdir(parents=True)
+            (profile/'cron').symlink_to(foreign,target_is_directory=True)
+            expected=profile/'cron/executions.db'
+            with patch.object(hermes,'HOME',home):
+                with self.assertRaisesRegex(ValueError,'real directory'):
+                    reconcile.validate_cron_ledger_inventory({'expected':expected})
+                with self.assertRaisesRegex(ValueError,'ancestor'):
+                    reconcile.ledger_binding(expected)
+
+    def test_ledger_binding_detects_ancestor_and_entry_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);home=base/'home';path=home/'profiles/expected/cron/executions.db';ledger(path)
+            with patch.object(hermes,'HOME',home):
+                binding=reconcile.ledger_binding(path)
+                replacement=path.with_name('replacement.db');replacement.write_bytes(path.read_bytes());replacement.chmod(0o600)
+                replacement.replace(path)
+                with self.assertRaisesRegex(ValueError,'path identity changed'):
+                    reconcile.verify_ledger_binding(path,binding)
+
+    def test_managed_schema_read_rejects_entry_replacement_after_descriptor_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp)/'home';path=home/'state.db';ledger(path);original=sqlite3.connect
+            replacement=home/'replacement.db';ledger(replacement)
+            with closing(original(replacement)) as connection,connection:
+                connection.execute('CREATE TABLE foreign_table(value TEXT)')
+            replaced=False
+            def race(*args,**kwargs):
+                nonlocal replaced
+                if not replaced and str(args[0]).startswith('file:/proc/self/fd/'):
+                    connection=original(*args,**kwargs);replaced=True;replacement.replace(path)
+                    return connection
+                return original(*args,**kwargs)
+            with patch.object(hermes,'HOME',home),patch.object(sqlite3,'connect',side_effect=race), \
+                 self.assertRaisesRegex(ValueError,'changed (while opening SQLite reader|during inventory)'):
+                hermes.managed_database_schema(path)
+            self.assertTrue(replaced)
+
+    def test_transaction_rejects_entry_replacement_without_publishing_foreign_inode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);home=base/'home';path=home/'profiles/p/cron/executions.db';ledger(path)
+            foreign=path.with_name('foreign.db');ledger(foreign)
+            with closing(sqlite3.connect(foreign)) as db,db:db.execute("UPDATE executions SET state='foreign'")
+            with patch.object(hermes,'HOME',home):
+                binding=reconcile.ledger_binding(path);before=reconcile.db_inventory(path)
+                content=reconcile.db_content_digest(path,before['counts'])
+                tx={'database_migrations':{'p':None}}
+                def replace(stage,_path):
+                    if stage=='before-commit':foreign.replace(path)
+                with patch.object(reconcile,'migration_test_hook',side_effect=replace), \
+                     patch.object(reconcile,'persist'),patch.object(hermes,'rename_exchange_at') as exchange, \
+                     self.assertRaisesRegex(ValueError,'live inode changed'):
+                    reconcile.migrate_ledger_transactionally(base,path,binding,before,content,tx,'p')
+                exchange.assert_not_called()
+                self.assertEqual(reconcile.db_inventory(path)['incidents'],None)
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(db.execute('SELECT state FROM executions').fetchone()[0],'foreign')
+
+    def test_transaction_rechecks_path_identity_after_connect_before_ddl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);home=base/'home';path=home/'profiles/p/cron/executions.db';ledger(path)
+            replacement=path.with_name('replacement.db');replacement.write_bytes(path.read_bytes());replacement.chmod(0o600)
+            with patch.object(hermes,'HOME',home):
+                binding=reconcile.ledger_binding(path);before=reconcile.db_inventory(path)
+                content=reconcile.db_content_digest(path,before['counts']);tx={'database_migrations':{'p':None}}
+                def replace(stage,_path):
+                    if stage=='before-connect':replacement.replace(path)
+                with patch.object(reconcile,'migration_test_hook',side_effect=replace), \
+                     patch.object(reconcile,'persist'), \
+                     self.assertRaisesRegex(ValueError,'identity changed after connect'):
+                    reconcile.migrate_ledger_transactionally(base,path,binding,before,content,tx,'p')
+                self.assertEqual(reconcile.db_inventory(path)['incidents'],None)
+
+    def test_committed_migration_receipt_rejects_exact_copy_substitution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);home=base/'home';path=home/'profiles/p/cron/executions.db';ledger(path)
+            with patch.object(hermes,'HOME',home),patch.object(reconcile,'persist'):
+                binding=reconcile.ledger_binding(path);before=reconcile.db_inventory(path)
+                content=reconcile.db_content_digest(path,before['counts']);tx={'database_migrations':{'p':None}}
+                reconcile.migrate_ledger_transactionally(base,path,binding,before,content,tx,'p')
+                receipt=tx['database_migrations']['p']
+                replacement=path.with_name('replacement.db')
+                replacement.write_bytes(path.read_bytes());replacement.chmod(0o600);replacement.replace(path)
+                with self.assertRaisesRegex(ValueError,'committed inode changed'):
+                    reconcile.verify_committed_ledger_binding(path,binding,receipt)
+
+    def test_committed_migration_receipt_allows_legitimate_incident_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);home=base/'home';path=home/'profiles/p/cron/executions.db';ledger(path)
+            with patch.object(hermes,'HOME',home),patch.object(reconcile,'persist'):
+                binding=reconcile.ledger_binding(path);before=reconcile.db_inventory(path)
+                content=reconcile.db_content_digest(path,before['counts']);tx={'database_migrations':{'p':None}}
+                reconcile.migrate_ledger_transactionally(base,path,binding,before,content,tx,'p')
+                with closing(sqlite3.connect(path)) as connection,connection:
+                    connection.execute("INSERT INTO cron_incidents(id,job_id,error_sig,state,first_seen_at,last_seen_at,error) VALUES('x','job','sig','detected','now','now','error')")
+                reconcile.verify_committed_ledger_binding(path,binding,tx['database_migrations']['p'])
+                reconcile.validate_schema_delta(before,reconcile.db_inventory(path),require_empty=False)
+
+    def test_final_verification_allows_incident_created_after_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);home=base/'home';path=home/'profiles/p/cron/executions.db';ledger(path)
+            with patch.object(hermes,'HOME',home),patch.object(reconcile,'persist'):
+                binding=reconcile.ledger_binding(path);before=reconcile.db_inventory(path)
+                content=reconcile.db_content_digest(path,before['counts'])
+                migration_tx={'database_migrations':{'p':None}}
+                reconcile.migrate_ledger_transactionally(
+                    base,path,binding,before,content,migration_tx,'p')
+            with closing(sqlite3.connect(path)) as connection,connection:
+                connection.execute("INSERT INTO cron_incidents(id,job_id,error_sig,state,first_seen_at,last_seen_at,error) VALUES('x','job','sig','detected','now','now','error')")
+            timer={'active_state':'active','unit_file_state':'enabled'}
+            tx={'units':{reconcile.DEPLOY_TIMER:timer},'config_hashes':{},
+                'reconciled_schemas':{'ledger':'schema'},'database_before':{'p':before},
+                'database_content_before':{'p':content},'database_identities':{'p':binding},
+                'database_migrations':migration_tx['database_migrations']}
+            with patch.object(hermes,'HOME',home), \
+                 patch.object(reconcile,'verify_candidate'),patch.object(reconcile,'verify_units'), \
+                 patch.object(reconcile,'verify_runtime'), \
+                 patch.object(reconcile,'unit_state',return_value=timer), \
+                 patch.object(hermes,'config_fingerprints',return_value={}), \
+                 patch.object(hermes,'live_schemas',return_value={'ledger':'schema'}), \
+                 patch.object(reconcile,'expected_databases',return_value={'p':path}):
+                reconcile.verify_final(tx,base)
+
+    def test_final_verification_rejects_exact_migrated_copy_substitution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);home=base/'home';path=home/'profiles/p/cron/executions.db';ledger(path)
+            with patch.object(hermes,'HOME',home),patch.object(reconcile,'persist'):
+                binding=reconcile.ledger_binding(path);before=reconcile.db_inventory(path)
+                content=reconcile.db_content_digest(path,before['counts'])
+                migration_tx={'database_migrations':{'p':None}}
+                reconcile.migrate_ledger_transactionally(
+                    base,path,binding,before,content,migration_tx,'p')
+            replacement=path.with_name('replacement.db')
+            replacement.write_bytes(path.read_bytes());replacement.chmod(0o600);replacement.replace(path)
+            timer={'active_state':'active','unit_file_state':'enabled'}
+            tx={'units':{reconcile.DEPLOY_TIMER:timer},'config_hashes':{},
+                'reconciled_schemas':{'ledger':'schema'},'database_before':{'p':before},
+                'database_content_before':{'p':content},'database_identities':{'p':binding},
+                'database_migrations':migration_tx['database_migrations']}
+            with patch.object(hermes,'HOME',home), \
+                 patch.object(reconcile,'verify_candidate'),patch.object(reconcile,'verify_units'), \
+                 patch.object(reconcile,'verify_runtime'), \
+                 patch.object(reconcile,'unit_state',return_value=timer), \
+                 patch.object(hermes,'config_fingerprints',return_value={}), \
+                 patch.object(hermes,'live_schemas',return_value={'ledger':'schema'}), \
+                 patch.object(reconcile,'expected_databases',return_value={'p':path}), \
+                 self.assertRaisesRegex(ValueError,'committed inode changed'):
+                reconcile.verify_final(tx,base)
+
+    def test_final_verification_rejects_exact_copy_substituted_after_pinned_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);home=base/'home';path=home/'profiles/p/cron/executions.db';ledger(path)
+            with patch.object(hermes,'HOME',home),patch.object(reconcile,'persist'):
+                binding=reconcile.ledger_binding(path);before=reconcile.db_inventory(path)
+                content=reconcile.db_content_digest(path,before['counts'])
+                migration_tx={'database_migrations':{'p':None}}
+                reconcile.migrate_ledger_transactionally(
+                    base,path,binding,before,content,migration_tx,'p')
+            replacement=path.with_name('replacement.db')
+            replacement.write_bytes(path.read_bytes());replacement.chmod(0o600)
+            timer={'active_state':'active','unit_file_state':'enabled'}
+            tx={'units':{reconcile.DEPLOY_TIMER:timer},'config_hashes':{},
+                'reconciled_schemas':{'ledger':'schema'},'database_before':{'p':before},
+                'database_content_before':{'p':content},'database_identities':{'p':binding},
+                'database_migrations':migration_tx['database_migrations']}
+            original_pinned=hermes.pinned_database;opens=0
+            @contextmanager
+            def substitute_after_first_snapshot(*args,**kwargs):
+                nonlocal opens
+                with original_pinned(*args,**kwargs) as opened:
+                    yield opened
+                opens+=1
+                if opens==1:replacement.replace(path)
+            with patch.object(hermes,'HOME',home), \
+                 patch.object(reconcile,'verify_candidate'),patch.object(reconcile,'verify_units'), \
+                 patch.object(reconcile,'verify_runtime'), \
+                 patch.object(reconcile,'unit_state',return_value=timer), \
+                 patch.object(hermes,'config_fingerprints',return_value={}), \
+                 patch.object(hermes,'live_schemas',return_value={'ledger':'schema'}), \
+                 patch.object(reconcile,'expected_databases',return_value={'p':path}), \
+                 patch.object(hermes,'pinned_database',side_effect=substitute_after_first_snapshot), \
+                 self.assertRaisesRegex(ValueError,'path changed during pinned inventory'):
+                reconcile.verify_final(tx,base)
+            self.assertGreaterEqual(opens,1)
+
+    def test_transaction_database_identities_bind_exact_profile_paths_and_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tx=self.complete_receipt(Path(tmp))
+            with self.receipt_incident(tx),patch.object(hermes,'BASE',Path(tmp)):
+                reconcile.validate_transaction_structure(tx,completion=True)
+            profiles=list(reconcile.EXPECTED_PROFILES)
+            changed=json.loads(json.dumps(tx))
+            changed['database_identities'][profiles[0]],changed['database_identities'][profiles[1]]=(
+                changed['database_identities'][profiles[1]],changed['database_identities'][profiles[0]])
+            with self.receipt_incident(tx),patch.object(hermes,'BASE',Path(tmp)), \
+                 self.assertRaisesRegex(ValueError,'canonical ancestor path'):
+                reconcile.validate_transaction_structure(changed,completion=True)
+            changed=json.loads(json.dumps(tx));changed['database_identities'][profiles[0]]['ancestors'].pop()
+            with self.receipt_incident(tx),patch.object(hermes,'BASE',Path(tmp)), \
+                 self.assertRaisesRegex(ValueError,'canonical ancestor path'):
+                reconcile.validate_transaction_structure(changed,completion=True)
+
+    def test_serialized_profile_path_mismatch_is_rejected_before_service_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);tx=self.journal_tx(base,'prepared');profiles=list(reconcile.EXPECTED_PROFILES)
+            tx['database_identities'][profiles[0]],tx['database_identities'][profiles[1]]=(
+                tx['database_identities'][profiles[1]],tx['database_identities'][profiles[0]])
+            with self.receipt_incident(tx),patch.object(hermes,'BASE',base), \
+                 patch.object(reconcile,'preflight',return_value=tx), \
+                 patch.object(reconcile,'enforce_offline') as offline, \
+                 patch.object(hermes,'ctl') as ctl, \
+                 self.assertRaisesRegex(ValueError,'journal is missing, unsafe, or invalid'):
+                reconcile.reconcile(tx['spec'])
+            offline.assert_not_called();ctl.assert_not_called()
 
     def test_receipt_hash_mismatch_has_no_journal_service_or_database_write(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -197,7 +541,7 @@ class PartialCutoverReconcileTests(unittest.TestCase):
                 with self.subTest(key=key),patch.object(hermes,'BASE',base),self.assertRaisesRegex(ValueError,'pinned'):
                     reconcile.validate_spec(changed)
 
-    def test_crash_after_database_commit_retries_without_second_initializer(self):
+    def test_unreceipted_database_commit_fails_closed_without_second_initializer(self):
         with tempfile.TemporaryDirectory() as tmp:
             base=Path(tmp);db=base/'executions.db';ledger(db);before=reconcile.db_inventory(db)
             with patch.object(reconcile,'EXPECTED_PROFILES',('profile',)):
@@ -205,13 +549,13 @@ class PartialCutoverReconcileTests(unittest.TestCase):
                 tx['database_before']={'profile':before}
                 tx['database_content_before']={'profile':reconcile.db_content_digest(db,before['counts'])}
                 common.atomic(base/reconcile.JOURNAL,tx)
-                def initialize(root,path):migrate(path)
-                with self.receipt_incident(tx),patch.object(hermes,'BASE',base),patch.object(reconcile,'expected_databases',return_value={'profile':db}),patch.object(reconcile,'verify_candidate',return_value=(base,base/'candidate')),patch.object(reconcile,'enforce_offline'),patch.object(reconcile,'official_initialize',side_effect=initialize) as official,patch.object(reconcile,'persist',side_effect=OSError('crash')):
+                def initialize(root,path,expected,inventory,content,*migration):migrate(path)
+                with self.receipt_incident(tx),patch.object(hermes,'BASE',base),patch.object(reconcile,'expected_databases',return_value={'profile':db}),patch.object(reconcile,'verify_candidate',return_value=(base,base/'candidate')),patch.object(reconcile,'enforce_offline'),patch.object(reconcile,'verify_ledger_binding'),patch.object(reconcile,'migrate_ledger_transactionally',side_effect=initialize) as official,patch.object(reconcile,'persist',side_effect=OSError('crash')):
                     with self.assertRaisesRegex(OSError,'crash'):reconcile.reconcile(tx['spec'])
                     official.assert_called_once()
                 self.assertEqual(reconcile.db_inventory(db)['incidents'],0)
-                with self.receipt_incident(tx),patch.object(hermes,'BASE',base),patch.object(reconcile,'expected_databases',return_value={'profile':db}),patch.object(reconcile,'verify_candidate',return_value=(base,base/'candidate')),patch.object(reconcile,'enforce_offline'),patch.object(reconcile,'official_initialize') as official,patch.object(reconcile,'persist',side_effect=OSError('later crash')):
-                    with self.assertRaisesRegex(OSError,'later crash'):reconcile.reconcile(tx['spec'])
+                with self.receipt_incident(tx),patch.object(hermes,'BASE',base),patch.object(reconcile,'expected_databases',return_value={'profile':db}),patch.object(reconcile,'verify_candidate',return_value=(base,base/'candidate')),patch.object(reconcile,'enforce_offline'),patch.object(reconcile,'verify_ledger_binding'),patch.object(reconcile,'migrate_ledger_transactionally') as official,patch.object(reconcile,'persist'):
+                    with self.assertRaisesRegex(ValueError,'without transaction intent'):reconcile.reconcile(tx['spec'])
                     official.assert_not_called()
 
     def test_same_count_initializer_mutation_is_rejected_before_journaling_profile(self):
@@ -221,15 +565,17 @@ class PartialCutoverReconcileTests(unittest.TestCase):
                 tx=self.journal_tx(base,'migrating');tx['database_before']={'profile':before}
                 tx['database_content_before']={'profile':reconcile.db_content_digest(db,before['counts'])}
                 common.atomic(base/reconcile.JOURNAL,tx)
-                def corrupt(root,path):
+                def corrupt(root,path,expected,inventory,content,*publication):
                     migrate(path)
                     with closing(sqlite3.connect(path)) as connection,connection:
                         connection.execute("UPDATE executions SET state='corrupt' WHERE id='one'")
+                    raise ValueError('existing cron database contents changed during migration')
                 with self.receipt_incident(tx),patch.object(hermes,'BASE',base), \
                      patch.object(reconcile,'expected_databases',return_value={'profile':db}), \
                      patch.object(reconcile,'verify_candidate',return_value=(base,base/'candidate')), \
                      patch.object(reconcile,'enforce_offline'), \
-                     patch.object(reconcile,'official_initialize',side_effect=corrupt), \
+                     patch.object(reconcile,'verify_ledger_binding'), \
+                     patch.object(reconcile,'migrate_ledger_transactionally',side_effect=corrupt), \
                      patch.object(reconcile,'persist') as persist, \
                      self.assertRaisesRegex(ValueError,'contents changed during migration'):
                     reconcile.reconcile(tx['spec'])
@@ -241,6 +587,9 @@ class PartialCutoverReconcileTests(unittest.TestCase):
             with patch.object(reconcile,'EXPECTED_PROFILES',('profile',)):
                 tx=self.journal_tx(base,'migrating');tx['database_before']={'profile':before}
                 tx['database_content_before']={'profile':reconcile.db_content_digest(db,before['counts'])}
+                entry=tx['database_identities']['profile']['entry']
+                tx['database_migrations']['profile']={
+                    'state':'committed','main':reconcile.main_inode_receipt(entry)}
                 tx['migrated_profiles']=['profile'];common.atomic(base/reconcile.JOURNAL,tx)
                 with closing(sqlite3.connect(db)) as connection,connection:
                     connection.execute("UPDATE executions SET state='corrupt' WHERE id='one'")
@@ -248,6 +597,8 @@ class PartialCutoverReconcileTests(unittest.TestCase):
                      patch.object(reconcile,'expected_databases',return_value={'profile':db}), \
                      patch.object(reconcile,'verify_candidate',return_value=(base,base/'candidate')), \
                      patch.object(reconcile,'enforce_offline'), \
+                     patch.object(reconcile,'verify_ledger_binding'), \
+                     patch.object(reconcile,'verify_committed_ledger_binding'), \
                      patch.object(reconcile,'official_initialize') as initialize, \
                      self.assertRaisesRegex(ValueError,'contents changed before migration'):
                     reconcile.reconcile(tx['spec'])
@@ -522,6 +873,33 @@ class PartialCutoverReconcileTests(unittest.TestCase):
             with patch.object(hermes,'HOME',home),patch.object(reconcile,'official_dependency_selection',return_value=foreign),self.assertRaisesRegex(ValueError,'outside'):
                 reconcile.dependency_closure_plan(candidate,source,proof)
 
+    @unittest.skipUnless(
+        (Path(reconcile.INCIDENT_CANDIDATE_ROOT)/'cron/incidents.py').is_file(),
+        'needs the sealed incident checkout')
+    def test_exact_transaction_sql_matches_sealed_official_initializer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);official=base/'official.db';transaction=base/'transaction.db'
+            ledger(official);ledger(transaction);before=reconcile.db_inventory(official)
+            code=("import runpy,sqlite3,sys,types; root=sys.argv[1]; "
+                  "cron=types.ModuleType('cron'); cron.__path__=[]; "
+                  "executions=types.ModuleType('cron.executions'); executions.EXECUTIONS_FILE=None; "
+                  "cron.executions=executions; sys.modules.update({'cron':cron,'cron.executions':executions}); "
+                  "constants=types.ModuleType('hermes_constants'); constants.get_hermes_home=lambda:None; "
+                  "clock=types.ModuleType('hermes_time'); clock.now=lambda:None; "
+                  "cli=types.ModuleType('hermes_cli'); cli.__path__=[]; util=types.ModuleType('hermes_cli.sqlite_util'); "
+                  "util.add_column_if_missing=lambda *args:None; "
+                  "sys.modules.update({'hermes_constants':constants,'hermes_time':clock,'hermes_cli':cli,'hermes_cli.sqlite_util':util}); "
+                  "initialize=runpy.run_path(root+'/cron/incidents.py')['_initialize_schema']; "
+                  "db=sqlite3.connect(sys.argv[2]); initialize(db); db.commit(); db.close()")
+            env={'HOME':str(base/'home'),'PATH':os.environ.get('PATH','/usr/bin:/bin'),
+                 'LANG':'C.UTF-8','LC_ALL':'C.UTF-8','PYTHONDONTWRITEBYTECODE':'1'}
+            subprocess.run([sys.executable,'-I','-c',code,reconcile.INCIDENT_CANDIDATE_ROOT,str(official)],
+                           check=True,env=env,capture_output=True,timeout=60)
+            migrate(transaction)
+            official_inventory=reconcile.db_inventory(official)
+            reconcile.validate_schema_delta(before,official_inventory)
+            self.assertEqual(reconcile.db_inventory(transaction),official_inventory)
+
     def test_initializer_uses_payload_python_for_multiple_homes_without_install_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             base=Path(tmp);root=base/'payload';root.mkdir();python=root/'tools/python/bin/python3'
@@ -606,6 +984,156 @@ class PartialCutoverReconcileTests(unittest.TestCase):
                 connection.execute("INSERT INTO executions VALUES('wal-row','done')");connection.commit()
                 self.assertEqual(reconcile.db_inventory(db)['counts']['executions'],2)
             finally:connection.close()
+
+    def test_dormant_wal_database_reads_adopt_empty_reader_sidecars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db=Path(tmp)/'executions.db';ledger(db)
+            with closing(sqlite3.connect(db)) as connection:
+                self.assertEqual(connection.execute('PRAGMA journal_mode=WAL').fetchone()[0],'wal')
+                connection.execute("INSERT INTO executions VALUES('checkpointed-row','done')")
+                connection.commit()
+            wal=db.with_name(db.name+'-wal');shm=db.with_name(db.name+'-shm')
+            self.assertFalse(wal.exists());self.assertFalse(shm.exists())
+            self.assertEqual(reconcile.db_inventory(db)['counts']['executions'],2)
+            self.assertEqual(len(reconcile.db_content_digest(db,{'executions':2})),64)
+            self.assertTrue(wal.exists());self.assertEqual(wal.stat().st_size,0)
+            self.assertTrue(shm.exists())
+
+    def test_wal_only_commit_racing_schema_inventory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp)/'home';db=home/'state.db';ledger(db)
+            writer=sqlite3.connect(db)
+            try:
+                writer.execute('PRAGMA journal_mode=WAL');writer.execute('PRAGMA wal_autocheckpoint=0')
+                with patch.object(hermes,'HOME',home):
+                    main_before=hermes.file_identity(db);real=hermes.assert_sqlite_unit
+                    committed=False
+                    def race(opened,*args,**kwargs):
+                        nonlocal committed
+                        if not committed:
+                            writer.execute("INSERT INTO executions VALUES('raced','done')")
+                            writer.commit();committed=True
+                        return real(opened,*args,**kwargs)
+                    with patch.object(hermes,'assert_sqlite_unit',side_effect=race), \
+                         self.assertRaisesRegex(ValueError,'SQLite unit changed'):
+                        hermes.managed_database_schema(db)
+                    self.assertTrue(committed)
+                    self.assertEqual(hermes.file_identity(db),main_before)
+            finally:writer.close()
+
+    def transaction_fixture(self,base,wal=False):
+        home=base/'home';path=home/'profiles/p/cron/executions.db';ledger(path)
+        keeper=None
+        if wal:
+            keeper=sqlite3.connect(path)
+            self.assertEqual(keeper.execute('PRAGMA journal_mode=WAL').fetchone()[0],'wal')
+            keeper.execute('PRAGMA wal_autocheckpoint=0')
+            keeper.execute("INSERT INTO executions VALUES('wal-row','done')");keeper.commit()
+        with patch.object(hermes,'HOME',home):
+            binding=reconcile.ledger_binding(path);before=reconcile.db_inventory(path)
+            content=reconcile.db_content_digest(path,before['counts'])
+        return home,path,binding,before,content,keeper
+
+    def test_crash_before_commit_rolls_back_and_exact_old_state_retries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);home,path,binding,before,content,keeper=self.transaction_fixture(base)
+            tx={'database_migrations':{'p':None}};durable={};crashed=False
+            def persist(value,phase=None):
+                nonlocal durable;durable=json.loads(json.dumps(value))
+            def hook(stage,_path):
+                nonlocal crashed
+                if stage=='before-commit' and not crashed:
+                    crashed=True;raise OSError('synthetic pre-commit crash')
+            with patch.object(hermes,'HOME',home),patch.object(reconcile,'persist',side_effect=persist), \
+                 patch.object(reconcile,'migration_test_hook',side_effect=hook), \
+                 self.assertRaisesRegex(OSError,'pre-commit'):
+                reconcile.migrate_ledger_transactionally(base,path,binding,before,content,tx,'p')
+            self.assertEqual(durable['database_migrations']['p'],{'state':'intent'})
+            self.assertEqual(reconcile.db_inventory(path),before)
+            with patch.object(hermes,'HOME',home),patch.object(reconcile,'persist',side_effect=persist):
+                reconcile.migrate_ledger_transactionally(base,path,binding,before,content,durable,'p')
+            self.assertEqual(durable['database_migrations']['p']['state'],'committed')
+            self.assertEqual(durable['database_migrations']['p']['main'],
+                             reconcile.main_inode_receipt(hermes.file_identity(path)))
+            self.assertEqual(reconcile.db_inventory(path)['incidents'],0)
+
+    def test_crash_after_commit_before_receipt_accepts_exact_migrated_state_without_rerun(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);home,path,binding,before,content,keeper=self.transaction_fixture(base)
+            tx={'database_migrations':{'p':None}};durable={};crashed=False
+            def persist(value,phase=None):
+                nonlocal durable;durable=json.loads(json.dumps(value))
+            def hook(stage,_path):
+                nonlocal crashed
+                if stage=='after-commit-before-persist' and not crashed:
+                    crashed=True;raise OSError('synthetic post-commit crash')
+            with patch.object(hermes,'HOME',home),patch.object(reconcile,'persist',side_effect=persist), \
+                 patch.object(reconcile,'migration_test_hook',side_effect=hook), \
+                 self.assertRaisesRegex(OSError,'post-commit'):
+                reconcile.migrate_ledger_transactionally(base,path,binding,before,content,tx,'p')
+            self.assertEqual(durable['database_migrations']['p'],{'state':'intent'})
+            self.assertEqual(reconcile.db_inventory(path)['incidents'],0)
+            with patch.object(hermes,'HOME',home),patch.object(reconcile,'persist',side_effect=persist), \
+                 patch.object(reconcile,'migration_test_hook') as hook_again:
+                reconcile.migrate_ledger_transactionally(base,path,binding,before,content,durable,'p')
+            self.assertNotIn('before-commit',[call.args[0] for call in hook_again.call_args_list])
+            self.assertEqual(durable['database_migrations']['p']['state'],'committed')
+            self.assertEqual(durable['database_migrations']['p']['main'],
+                             reconcile.main_inode_receipt(hermes.file_identity(path)))
+
+    def test_transaction_migration_keeps_live_inode_and_never_uses_rename_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);home,path,binding,before,content,keeper=self.transaction_fixture(base)
+            tx={'database_migrations':{'p':None}};inode=(path.stat().st_dev,path.stat().st_ino)
+            with patch.object(hermes,'HOME',home),patch.object(reconcile,'persist'), \
+                 patch.object(hermes,'rename_exchange_at') as exchange_at, \
+                 patch.object(hermes,'rename_exchange') as exchange:
+                reconcile.migrate_ledger_transactionally(base,path,binding,before,content,tx,'p')
+            exchange_at.assert_not_called();exchange.assert_not_called()
+            self.assertEqual((path.stat().st_dev,path.stat().st_ino),inode)
+            self.assertFalse(any('reconcile' in item.name for item in path.parent.iterdir()))
+
+    def test_wal_transaction_preserves_mode_content_and_live_inode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);home,path,binding,before,content,keeper=self.transaction_fixture(base,wal=True)
+            try:
+                tx={'database_migrations':{'p':None}};inode=(path.stat().st_dev,path.stat().st_ino)
+                with patch.object(hermes,'HOME',home),patch.object(reconcile,'persist'):
+                    reconcile.migrate_ledger_transactionally(base,path,binding,before,content,tx,'p')
+                self.assertEqual((path.stat().st_dev,path.stat().st_ino),inode)
+                self.assertEqual(keeper.execute('PRAGMA journal_mode').fetchone()[0],'wal')
+                self.assertEqual(reconcile.db_content_digest(path,before['counts']),content)
+                self.assertEqual(reconcile.db_inventory(path)['incidents'],0)
+            finally:keeper.close()
+
+    def test_mixed_or_foreign_state_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);home,path,binding,before,content,keeper=self.transaction_fixture(base)
+            migrate(path)
+            with closing(sqlite3.connect(path)) as db,db:
+                db.execute("UPDATE executions SET state='foreign' WHERE id='one'")
+            tx={'database_migrations':{'p':{'state':'intent'}}}
+            with patch.object(hermes,'HOME',home),patch.object(reconcile,'persist') as persist, \
+                 self.assertRaisesRegex(ValueError,'neither exact old nor exact migrated'):
+                reconcile.migrate_ledger_transactionally(base,path,binding,before,content,tx,'p')
+            persist.assert_not_called()
+
+    def test_transaction_receipt_accepts_only_intent_and_committed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);template=self.journal_tx(base,'migrating')
+            profile=reconcile.EXPECTED_PROFILES[0]
+            for state in ['intent','committed']:
+                tx=json.loads(json.dumps(template));migration={'state':state}
+                if state=='committed':
+                    entry=tx['database_identities'][profile]['entry']
+                    migration['main']=reconcile.main_inode_receipt(entry)
+                tx['database_migrations'][profile]=migration
+                with self.subTest(state=state),self.receipt_incident(tx),patch.object(hermes,'BASE',base):
+                    reconcile.validate_transaction_structure(tx)
+            tx=json.loads(json.dumps(template));tx['database_migrations'][profile]={'state':'candidate-ready'}
+            with self.receipt_incident(tx),patch.object(hermes,'BASE',base), \
+                 self.assertRaisesRegex(ValueError,'migration state'):
+                reconcile.validate_transaction_structure(tx)
 
     def test_executor_verb_refuses_gateway_cgroup_before_write(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -720,6 +1248,19 @@ class PartialCutoverReconcileTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError,'journal is missing, unsafe, or invalid'):
                         reconcile.reconcile(tx['spec'])
                 candidate.assert_not_called();database.assert_not_called();ctl.assert_not_called()
+
+    def test_later_phase_journal_without_committed_receipts_cannot_align_or_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);tx=self.journal_tx(base,'migrated')
+            tx['database_migrations']={name:None for name in reconcile.EXPECTED_PROFILES}
+            common.atomic(base/reconcile.JOURNAL,tx)
+            with self.receipt_incident(tx),patch.object(hermes,'BASE',base), \
+                 patch.object(reconcile,'verify_candidate') as candidate, \
+                 patch.object(hermes,'publish_file') as publish, \
+                 patch.object(hermes,'ctl') as ctl:
+                with self.assertRaisesRegex(ValueError,'journal is missing, unsafe, or invalid'):
+                    reconcile.reconcile(tx['spec'])
+            candidate.assert_not_called();publish.assert_not_called();ctl.assert_not_called()
 
     def test_completion_receipt_rejects_every_substituted_incident_coordinate(self):
         mutations={

@@ -1,5 +1,5 @@
 """Receipt-bound Hermes cutover using the upstream installer, never auth restore."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import ctypes
 import datetime as dt
 import errno
@@ -15,6 +15,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from types import SimpleNamespace
 import zipfile
 
 import executor as common
@@ -169,6 +170,16 @@ def rename_exchange(left,right):
     finally:os.close(directory)
 
 
+def rename_exchange_at(left_directory,left_name,right_directory,right_name):
+    """Atomically exchange entries in two pinned directories."""
+    libc=ctypes.CDLL(None,use_errno=True);function=getattr(libc,'renameat2',None)
+    if function is None:raise OSError(errno.ENOSYS,'renameat2 is required for Hermes publication')
+    function.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
+    function.restype=ctypes.c_int
+    if function(left_directory,os.fsencode(left_name),right_directory,os.fsencode(right_name),2)!=0:
+        error=ctypes.get_errno();raise OSError(error,os.strerror(error))
+
+
 def atomic_publish_bytes(target,data,mode,expected_identity):
     """CAS-replace one owned file, retaining both entries on uncertainty."""
     target=Path(target);target.parent.mkdir(parents=True,exist_ok=True)
@@ -313,12 +324,227 @@ def align_dashboard_unit(expected_identity):
     atomic_publish_bytes(path,''.join(lines).encode(),path.stat().st_mode&0o777,expected_identity)
 
 
+def managed_database(path):
+    """Whether path is a live store owned by the gateway or one direct profile."""
+    path=Path(path)
+    try:parts=path.relative_to(HOME).parts
+    except ValueError:return False
+    return (len(parts)==1 and path.suffix=='.db'
+            or len(parts)==2 and parts[0]=='cron' and path.suffix=='.db'
+            or len(parts)==3 and parts[0]=='profiles' and path.suffix=='.db'
+            or len(parts)==4 and parts[0]=='profiles' and parts[2]=='cron'
+            and path.suffix=='.db')
+
+
+def _managed_directory(path,required=False):
+    """Return a stable real managed directory, rejecting link indirection."""
+    path=Path(path)
+    try:before=path.lstat()
+    except FileNotFoundError:
+        if required:raise ValueError('Hermes managed database root is missing') from None
+        return None
+    if not stat.S_ISDIR(before.st_mode):
+        raise ValueError('Hermes managed database root must be a real directory')
+    after=path.lstat()
+    fields=lambda value:(value.st_dev,value.st_ino,value.st_mode,value.st_uid,value.st_gid)
+    if fields(before)!=fields(after):raise ValueError('Hermes managed database root changed during inventory')
+    return fields(after)
+
+
+def _directory_identity(path,value):
+    return {'path':str(path),'device':value.st_dev,'inode':value.st_ino,'mode':value.st_mode,
+            'uid':value.st_uid,'gid':value.st_gid}
+
+
+def _file_identity_fd(descriptor):
+    """Fingerprint the exact already-open regular file, never a pathname."""
+    before=os.fstat(descriptor)
+    if not stat.S_ISREG(before.st_mode):raise ValueError('Hermes database must be a regular file')
+    digest=hashlib.sha256();offset=os.lseek(descriptor,0,os.SEEK_CUR)
+    os.lseek(descriptor,0,os.SEEK_SET)
+    while True:
+        chunk=os.read(descriptor,1024*1024)
+        if not chunk:break
+        digest.update(chunk)
+    os.lseek(descriptor,offset,os.SEEK_SET);after=os.fstat(descriptor)
+    fields=lambda value:(value.st_dev,value.st_ino,value.st_size,value.st_mode,value.st_uid,
+                         value.st_gid,value.st_mtime_ns,value.st_ctime_ns)
+    if fields(before)!=fields(after):raise ValueError('Hermes database changed while fingerprinting')
+    return {'sha256':digest.hexdigest(),'device':after.st_dev,'inode':after.st_ino,
+            'size':after.st_size,'mode':after.st_mode,'uid':after.st_uid,'gid':after.st_gid,
+            'mtime_ns':after.st_mtime_ns,'ctime_ns':after.st_ctime_ns}
+
+
+def sqlite_unit_identity(parent_fd,name):
+    """Bind SQLite main, WAL and SHM entries in one pinned directory.
+
+    A WAL transaction can change logical contents without changing the main
+    file. Missing sidecars are explicit so their creation/removal is a change.
+    """
+    result={}
+    for kind,suffix in [('main',''),('wal','-wal'),('shm','-shm')]:
+        try:descriptor=os.open(name+suffix,os.O_RDONLY|getattr(os,'O_NOFOLLOW',0),dir_fd=parent_fd)
+        except FileNotFoundError:
+            if kind=='main':raise ValueError('Hermes database main file is missing') from None
+            result[kind]=None;continue
+        try:
+            identity=_file_identity_fd(descriptor)
+            if kind=='shm':
+                # SQLite mutates lock bytes in the shared-memory file even for
+                # readers. Bind the entry/inode/size, not volatile lock bytes.
+                identity=dict(identity,sha256='0'*64,mtime_ns=0,ctime_ns=0)
+            result[kind]=identity
+        finally:os.close(descriptor)
+    return result
+
+
+def assert_sqlite_unit(opened,expected=None,label='Hermes managed database'):
+    current=sqlite_unit_identity(opened.parent_fd,opened.name)
+    expected=opened.unit if expected is None else expected
+    if current!=expected:raise ValueError(label+' SQLite unit changed')
+    return current
+
+
+def sqlite_read_uri(opened):
+    """Return a locking read-only URI for an already-pinned SQLite unit."""
+    return f'file:{opened.sqlite_path}?mode=ro'
+
+
+def adopt_sqlite_reader_unit(opened,connection):
+    """Account for empty WAL sidecars created by SQLite's own reader.
+
+    A locking read of a dormant database in persistent WAL mode creates an
+    empty WAL and its SHM file. Accept only that exact transition, immediately
+    after connect, and make it the pinned unit for all subsequent checks. A
+    non-empty WAL or any main-file change remains a concurrent mutation.
+    """
+    # SQLite creates WAL sidecars lazily on the first statement, not connect.
+    connection.execute('PRAGMA schema_version').fetchone()
+    current=sqlite_unit_identity(opened.parent_fd,opened.name);original=opened.unit
+    if current==original:return current
+    reader_sidecars=(original['wal'] is None and original['shm'] is None
+                     and current['main']==original['main']
+                     and current['wal'] is not None and current['wal']['size']==0
+                     and current['shm'] is not None)
+    if not reader_sidecars:raise ValueError('Hermes database changed while opening SQLite reader')
+    original.clear();original.update(current)
+    return current
+
+
+@contextmanager
+def pinned_database(path,writable=False,managed=True):
+    """Open a managed DB through an all-nofollow descriptor chain.
+
+    The yielded namespace owns pinned root, parent and file descriptors until
+    the context exits. SQLite callers must use ``sqlite_path`` rather than the
+    original pathname.
+    """
+    path=Path(path);home=Path(HOME)
+    if managed and not managed_database(path):raise ValueError('Hermes database is outside managed roots')
+    try:relative=path.relative_to(home)
+    except ValueError:
+        if managed:raise ValueError('Hermes database is outside HERMES_HOME') from None
+        home=path.parent;relative=Path(path.name)
+    if not home.is_absolute() or not path.is_absolute():raise ValueError('database path must be absolute')
+    descriptors=[];ancestors=[];yielded=False
+    flags=os.O_RDONLY|getattr(os,'O_DIRECTORY',0)|getattr(os,'O_NOFOLLOW',0)
+    try:
+        current=os.open('/',flags);descriptors.append(current);coordinate=Path('/')
+        for part in home.parts[1:]:
+            current=os.open(part,flags,dir_fd=current);descriptors.append(current)
+            coordinate=coordinate/part
+        value=os.fstat(current)
+        if not stat.S_ISDIR(value.st_mode):raise ValueError('Hermes managed database root is unsafe')
+        ancestors.append(_directory_identity(home,value))
+        for part in relative.parts[:-1]:
+            current=os.open(part,flags,dir_fd=current);descriptors.append(current)
+            coordinate=coordinate/part;value=os.fstat(current)
+            if not stat.S_ISDIR(value.st_mode):raise ValueError('Hermes managed database ancestor is unsafe')
+            ancestors.append(_directory_identity(coordinate,value))
+        file_flags=(os.O_RDWR if writable else os.O_RDONLY)|getattr(os,'O_NOFOLLOW',0)
+        database=os.open(relative.parts[-1],file_flags,dir_fd=current);descriptors.append(database)
+        entry=_file_identity_fd(database);unit=sqlite_unit_identity(current,relative.parts[-1])
+        if unit['main']!=entry:raise ValueError('Hermes database changed while binding SQLite unit')
+        yielded=True
+        yield SimpleNamespace(path=path,relative=relative,parent_fd=current,fd=database,
+                              name=relative.parts[-1],ancestors=ancestors,entry=entry,unit=unit,
+                              sqlite_path=f'/proc/self/fd/{current}/{relative.parts[-1]}')
+    except OSError as error:
+        if yielded:raise
+        raise ValueError('Hermes managed database descriptor chain is unsafe') from error
+    finally:
+        for descriptor in reversed(descriptors):
+            try:os.close(descriptor)
+            except OSError:pass
+
+
+def pinned_database_binding(path):
+    with pinned_database(path) as opened:
+        return {'ancestors':opened.ancestors,'entry':opened.entry,'unit':opened.unit}
+
+
 def databases():
-    return sorted(p for p in HOME.rglob('*.db') if p.is_file() and not p.is_symlink()
-                  and not any(x in p.parts for x in ['node_modules','.git','tools','installs','hermes-agent']))
+    # Do not recursively discover browser caches, snapshots, nested sandboxes or
+    # nested project databases. Only roots served directly by Hermes are managed stores.
+    home=Path(HOME)
+    roots={home:_managed_directory(home,required=True)}
+    cron=home/'cron';cron_identity=_managed_directory(cron)
+    if cron_identity is not None:roots[cron]=cron_identity
+    profiles=home/'profiles';profiles_identity=_managed_directory(profiles)
+    if profiles_identity is not None:
+        for profile in profiles.iterdir():
+            try:mode=profile.lstat().st_mode
+            except FileNotFoundError:raise ValueError('Hermes profile root changed during inventory') from None
+            if not stat.S_ISDIR(mode):
+                if stat.S_ISLNK(mode):raise ValueError('Hermes profile root must be a real directory')
+                continue
+            roots[profile]=_managed_directory(profile,required=True)
+            profile_cron=profile/'cron';identity=_managed_directory(profile_cron)
+            if identity is not None:roots[profile_cron]=identity
+        if _managed_directory(profiles,required=True)!=profiles_identity:
+            raise ValueError('Hermes profiles root changed during inventory')
+    found=[]
+    for root,identity in roots.items():
+        for path in root.iterdir():
+            if path.suffix!='.db':continue
+            try:mode=path.lstat().st_mode
+            except FileNotFoundError:raise ValueError('Hermes database entry changed during inventory') from None
+            if stat.S_ISLNK(mode):raise ValueError('Hermes managed database must not be a symlink')
+            if stat.S_ISREG(mode) and managed_database(path):found.append(path)
+        if _managed_directory(root,required=True)!=identity:
+            raise ValueError('Hermes managed database root changed during inventory')
+    return sorted(found)
 
 
-def live_schemas():return {str(p):common.db_schema(p) for p in databases()}
+def managed_database_schema(path):
+    """Run integrity/schema reads against the exact descriptor-bound inode."""
+    with pinned_database(path) as opened:
+        binding={'ancestors':opened.ancestors,'entry':opened.entry,'unit':opened.unit}
+        uri=sqlite_read_uri(opened)
+        with closing(sqlite3.connect(uri,uri=True)) as connection:
+            adopt_sqlite_reader_unit(opened,connection)
+            if connection.execute('PRAGMA quick_check').fetchall()!=[('ok',)]:
+                raise ValueError('database integrity check failed')
+            rows=connection.execute(
+                "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+            version=connection.execute('PRAGMA user_version').fetchone()[0]
+            migration_tables={'whatsmeow_version','schema_version','schema_migrations',
+                              'alembic_version','db_version'}
+            tables=[row[1] for row in rows if row[0]=='table' and row[1].lower() in migration_tables]
+            metadata=[]
+            for table in tables:
+                quoted='"'+table.replace('"','""')+'"'
+                metadata.append((table,connection.execute(
+                    f'SELECT * FROM {quoted} LIMIT 1000').fetchall()))
+        if _file_identity_fd(opened.fd)!=opened.entry:
+            raise ValueError('Hermes managed database changed during inventory')
+        assert_sqlite_unit(opened,label='Hermes managed database inventory')
+    if pinned_database_binding(path)!=binding:
+        raise ValueError('Hermes managed database path changed during inventory')
+    return hashlib.sha256(repr((rows,version,metadata)).encode()).hexdigest()
+
+
+def live_schemas():return {str(path):managed_database_schema(path) for path in databases()}
 
 
 def snapshot(destination):
@@ -326,8 +552,13 @@ def snapshot(destination):
     schemas={}
     for path in databases():
         target=destination/path.relative_to(HOME);target.parent.mkdir(parents=True,exist_ok=True)
-        with closing(sqlite3.connect(f'file:{path}?mode=ro',uri=True)) as source:
+        with pinned_database(path) as opened,closing(
+                sqlite3.connect(sqlite_read_uri(opened),uri=True)) as source:
+            adopt_sqlite_reader_unit(opened,source)
             with closing(sqlite3.connect(target)) as copy:source.backup(copy)
+            if _file_identity_fd(opened.fd)!=opened.entry:
+                raise ValueError('Hermes managed database changed during snapshot')
+            assert_sqlite_unit(opened,label='Hermes managed database snapshot')
         target.chmod(0o600);schemas[str(path)]=common.db_schema(target)
     return schemas
 
@@ -340,13 +571,18 @@ def snapshot_archive(destination):
     temporary=destination.with_suffix('.tmp')
     with tempfile.TemporaryDirectory(prefix='sqlite-copy-',dir=destination.parent) as folder:
         with zipfile.ZipFile(temporary,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=1) as archive:
-            for path in sorted(databases(),key=lambda p:p.stat().st_size,reverse=True):
-                # Budget both a disposable database and its worst-case ZIP growth.
-                if shutil.disk_usage(destination.parent).free<1024**3+2*path.stat().st_size:
-                    raise ValueError('compressed backup disk reserve')
+            for path in databases():
                 target=Path(folder)/'snapshot.db'
-                with closing(sqlite3.connect(f'file:{path}?mode=ro',uri=True)) as source:
+                with pinned_database(path) as opened,closing(
+                        sqlite3.connect(sqlite_read_uri(opened),uri=True)) as source:
+                    adopt_sqlite_reader_unit(opened,source)
+                    # Budget both a disposable database and its worst-case ZIP growth.
+                    if shutil.disk_usage(destination.parent).free<1024**3+2*opened.entry['size']:
+                        raise ValueError('compressed backup disk reserve')
                     with closing(sqlite3.connect(target)) as copy:source.backup(copy)
+                    if _file_identity_fd(opened.fd)!=opened.entry:
+                        raise ValueError('Hermes managed database changed during snapshot')
+                    assert_sqlite_unit(opened,label='Hermes managed database snapshot')
                 schemas[str(path)]=common.db_schema(target)
                 archive.write(target,str(path.relative_to(HOME)))
                 target.unlink()
